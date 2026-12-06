@@ -1,0 +1,187 @@
+"""凭证加载：env > creds_file > legacy LevelDB。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+
+LOCAL_STORAGE_DIR = Path.home() / "Library/Application Support/todo-list/Local Storage/leveldb"
+CREDS_FILE = Path.home() / ".todo-cli-creds.json"
+
+
+class CredentialError(RuntimeError):
+    """凭证缺失、损坏或配置不安全。"""
+
+    def __init__(self, message: str, hint: str | None = None):
+        super().__init__(message)
+        self.hint = hint
+
+
+@dataclass(frozen=True)
+class Credentials:
+    token: str
+    user_id: int
+    user_name: str = ""
+    source: str = ""
+
+    @property
+    def token_fingerprint(self) -> str:
+        """用于缓存隔离的不可逆短指纹，不保存明文 token。"""
+        return hashlib.sha256(self.token.encode()).hexdigest()[:16]
+
+
+def _validate(token: object, user_id: object, user_name: object, source: str) -> Credentials:
+    if not isinstance(token, str) or not token.strip():
+        raise CredentialError(f"{source} 中缺少合法 token")
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError) as exc:
+        raise CredentialError(f"{source} 中的 userId 不是合法数字: {user_id!r}") from exc
+    if uid <= 0:
+        raise CredentialError(f"{source} 中的 userId 必须大于 0: {uid}")
+    name = user_name if isinstance(user_name, str) else ""
+    return Credentials(token=token, user_id=uid, user_name=name, source=source)
+
+
+def _load_from_env() -> Credentials | None:
+    token = os.environ.get("TODO_CLI_TOKEN")
+    user_id = os.environ.get("TODO_CLI_USER_ID")
+    user_name = os.environ.get("TODO_CLI_USER_NAME", "")
+    if token and user_id:
+        return _validate(token, user_id, user_name, "env")
+    if token or user_id:
+        raise CredentialError(
+            "TODO_CLI_TOKEN / TODO_CLI_USER_ID 只设了一个",
+            "两个都要设；或两个都不设，让 CLI 读取本机凭证文件",
+        )
+    return None
+
+
+def _load_from_creds_file(path: Path | None = None) -> Credentials | None:
+    path = path or CREDS_FILE
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink():
+        raise CredentialError(f"凭证文件不能是符号链接: {path}")
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as exc:
+        raise CredentialError(f"无法检查凭证文件: {path}", str(exc)) from exc
+    if mode & 0o077:
+        raise CredentialError(
+            f"凭证文件权限过宽: {oct(mode)}",
+            f"执行 chmod 600 {path}",
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CredentialError(
+            f"凭证文件已存在但无法读取: {path}",
+            "重新启动已改造的 Todo清单 应用，让它生成完整凭证",
+        ) from exc
+    if not isinstance(data, dict):
+        raise CredentialError(f"凭证文件格式错误，应为 JSON 对象: {path}")
+    return _validate(data.get("token"), data.get("userId"), data.get("userName", ""), "creds_file")
+
+
+def _extract_object_around(text: str, hit: int) -> dict | None:
+    left = max(0, hit - 8000)
+    open_idx = text.rfind("{", left, hit)
+    if open_idx < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(open_idx, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    value = json.loads(text[open_idx:index + 1])
+                except json.JSONDecodeError:
+                    return None
+                return value if isinstance(value, dict) else None
+    return None
+
+
+def _load_from_leveldb(path: Path | None = None) -> Credentials:
+    path = path or LOCAL_STORAGE_DIR
+    if not path.exists():
+        raise CredentialError(
+            f"找不到 Todo清单 数据目录: {path}",
+            "先打开 Todo清单 应用并登录；或设置 TODO_CLI_TOKEN + TODO_CLI_USER_ID",
+        )
+
+    token_marker = '"token":"'.encode("utf-16-le")
+    best: dict | None = None
+    best_len = -1
+    try:
+        files = sorted(path.iterdir())
+    except OSError as exc:
+        raise CredentialError(f"无法读取 Todo清单 数据目录: {path}") from exc
+
+    for file_path in files:
+        try:
+            if not file_path.is_file() or file_path.stat().st_size <= 0:
+                continue
+            raw = file_path.read_bytes()
+        except OSError:
+            continue
+        cursor = 0
+        while True:
+            hit = raw.find(token_marker, cursor)
+            if hit < 0:
+                break
+            cursor = hit + 1
+            parity = hit & 1
+            start = max(0, hit - 4000)
+            start += (start & 1) ^ parity
+            end = min(len(raw), hit + 8000)
+            end -= (end & 1) ^ parity
+            text = raw[start:end].decode("utf-16-le", errors="replace")
+            token_match = re.search(r'"token"\s*:\s*"[0-9a-fA-F]{16,64}"', text)
+            if not token_match:
+                continue
+            value = _extract_object_around(text, token_match.start())
+            if not value or not value.get("token") or not value.get("userId"):
+                continue
+            if len(value) > best_len:
+                best = value
+                best_len = len(value)
+
+    if not best:
+        raise CredentialError(
+            "未在 LocalStorage 中找到 token",
+            "打开 Todo清单 应用重新登录，或修复 creds_file 改造",
+        )
+    return _validate(best.get("token"), best.get("userId"), best.get("userName", ""), "LevelDB")
+
+
+def load_credentials() -> Credentials:
+    """返回一次命令全程复用的凭证及真实来源。"""
+    env_credentials = _load_from_env()
+    if env_credentials:
+        return env_credentials
+    file_credentials = _load_from_creds_file()
+    if file_credentials:
+        return file_credentials
+    return _load_from_leveldb()
