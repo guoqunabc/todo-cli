@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import plistlib
 import shlex
 import sys
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import NoReturn
+from xml.parsers.expat import ExpatError
 
-from .client import ApiError
+from .client import ApiError, AuthError, TransportError
 from .credentials import CredentialError, load_credentials
 from .domain import (
-    TZ_LOCAL,
     AmbiguousTaskError,
     DomainError,
     MutationOutcome,
@@ -27,6 +29,7 @@ from .domain import (
     fmt_time,
     gen_task_id,
     is_active,
+    local_timezone,
     parse_due,
     parse_remind,
     render_table,
@@ -80,7 +83,7 @@ def _render(service: TodoService, tasks: list[dict], **kwargs) -> str:
 
 def _print_mutation_outcome(outcome: MutationOutcome) -> None:
     if outcome.recovered_from_ambiguous:
-        print("  状态: 请求响应丢失，已通过远端状态核验确认成功")
+        print("  状态: 请求响应无法确认，已通过远端状态核验确认成功")
     elif outcome.verified:
         print("  状态: 云端已提交并核验")
     else:
@@ -95,7 +98,25 @@ def _version_label(outcome: MutationOutcome) -> str:
 
 def _matches_fields(tasks: list[dict], task_id: str, expected: dict[str, object]) -> bool:
     remote = next((task for task in tasks if task.get("taskId") == task_id), None)
-    return bool(remote) and all(remote.get(key) == value for key, value in expected.items())
+    return remote is not None and all(
+        _matches_field(key, remote.get(key), value) for key, value in expected.items()
+    )
+
+
+def _matches_field(key: str, actual: object, expected: object) -> bool:
+    if key == "snowAssess":
+        return type(actual) is int and actual == expected
+    if actual == expected:
+        return True
+    if key in ("taskDescribe", "standbyStr2") and expected == "" and actual is None:
+        return True
+    if key == "standbyStr2" and isinstance(actual, str) and isinstance(expected, str):
+        expected_items = _parse_sublist(expected, collapse_whitespace=False)
+        return (
+            bool(expected_items)
+            and _parse_sublist(actual, collapse_whitespace=False) == expected_items
+        )
+    return False
 
 
 def confirm(prompt: str) -> bool:
@@ -120,9 +141,9 @@ def cmd_list(args) -> None:
 
 
 def cmd_today(args) -> None:
+    today_start, today_end = day_range(datetime.now(local_timezone()))
     service = get_service()
     tasks = service.snapshot_fetch()
-    today_start, today_end = day_range(datetime.now(TZ_LOCAL))
     today_pool = [
         task for task in tasks
         if not task.get("delete") and today_start <= task.get("todoTime", 0) < today_end
@@ -154,9 +175,10 @@ def cmd_today(args) -> None:
 
 
 def cmd_overdue(args) -> None:
+    now = datetime.now(local_timezone())
+    today_start, _ = day_range(now)
     service = get_service()
     tasks = service.snapshot_fetch()
-    today_start, _ = day_range(datetime.now(TZ_LOCAL))
     pool = [
         task for task in tasks
         if not task.get("delete")
@@ -173,7 +195,8 @@ def cmd_overdue(args) -> None:
     category_map = _categories(service)
     rows: list[str] = []
     for task in pool:
-        days = (today_start - (task.get("todoTime") or 0)) // 86_400_000
+        due_date = datetime.fromtimestamp(task["todoTime"] / 1000, now.tzinfo).date()
+        days = (now.date() - due_date).days
         identifier = short_id(task["taskId"]) if not args.no_id else ""
         prefix = f"{identifier}  " if identifier else ""
         metadata: list[str] = []
@@ -226,6 +249,45 @@ def cmd_whoami(_args) -> None:
     print(f"token    : {credentials.token[:8]}…{credentials.token[-4:]}  (来源: {credentials.source})")
 
 
+def _installed_app_version() -> str | None:
+    for applications in (Path("/Applications"), Path.home() / "Applications"):
+        info_path = applications / "Todo清单.app" / "Contents" / "Info.plist"
+        try:
+            with info_path.open("rb") as stream:
+                info = plistlib.load(stream)
+        except (OSError, ValueError, ExpatError):
+            continue
+        if isinstance(info, dict):
+            version = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion")
+            if isinstance(version, str) and version:
+                return version
+    return None
+
+
+def cmd_doctor(_args) -> None:
+    print(f"macOS 应用版本: {_installed_app_version() or '未检测到'}")
+    try:
+        service = get_service()
+    except CredentialError:
+        print("凭证来源: 未能加载")
+        raise
+    credentials = service.credentials
+    print(f"凭证来源: {credentials.source}")
+    if credentials.file_mtime is not None:
+        modified = datetime.fromtimestamp(credentials.file_mtime).astimezone()
+        print(f"凭证文件更新时间: {modified:%Y-%m-%d %H:%M:%S %z}")
+
+    try:
+        server_version = service.client.get_current_version()
+    except AuthError:
+        die("云端鉴权失败，现有凭证已失效", "更新当前来源的凭证后，再运行 todo doctor")
+    except TransportError:
+        die("云端连接失败，暂时无法确认凭证", "检查网络后，再运行 todo doctor")
+    except ApiError:
+        die("云端接口返回异常，暂时无法确认凭证")
+    print(f"云端鉴权: 通过（任务同步版本 {server_version}）")
+
+
 def cmd_export_creds(_args) -> None:
     credentials = get_service().credentials
     print(f"export TODO_CLI_USER_ID={credentials.user_id}")
@@ -235,10 +297,10 @@ def cmd_export_creds(_args) -> None:
 
 
 def cmd_review(args) -> None:
+    now = datetime.now(local_timezone())
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     service = get_service()
     tasks = service.snapshot_full()
-    now = datetime.now(TZ_LOCAL)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if args.month:
         period_start = today_start.replace(day=1)
         period_label = f"本月 ({period_start.strftime('%Y-%m')})"
@@ -281,7 +343,8 @@ def cmd_review(args) -> None:
         print("\n🚨 挂太久了（>14 天未完成，按起始时间）")
         category_map = _categories(service)
         for task in long_pending[:args.long_limit]:
-            days = (today_start_ms - (task.get("createTime") or 0)) // 86_400_000
+            created = datetime.fromtimestamp((task.get("createTime") or 0) / 1000, now.tzinfo)
+            days = (now.date() - created.date()).days
             category_id = task.get("standbyInt1") or 0
             category = (
                 f"[{category_map[category_id]['categoryName']}] "
@@ -324,7 +387,7 @@ def cmd_add(args) -> None:
     reminder_time = parse_remind(args.remind, todo_time) if args.remind else 0
     if not args.no_parse and not args.due and not args.remind:
         cleaned, automatic_due, automatic_reminder = _parse_chinese_datetime(
-            content, datetime.now(TZ_LOCAL),
+            content, datetime.now(local_timezone()),
         )
         if (automatic_due or automatic_reminder) and cleaned:
             content = cleaned
@@ -349,7 +412,7 @@ def cmd_add(args) -> None:
         "taskSort": 100.0,
         "standbyInt1": category_id,
         "snowAdd": 0,
-        "snowAssess": args.difficulty,
+        "snowAssess": args.difficulty if args.difficulty is not None else 0,
         "standbyStr1": None,
         "standbyStr2": args.sublist,
         "standbyStr3": None,
@@ -362,6 +425,13 @@ def cmd_add(args) -> None:
         "standbyInt1": category_id,
         "delete": False,
     }
+    for key, supplied in (
+        ("taskDescribe", args.describe),
+        ("snowAssess", args.difficulty),
+        ("standbyStr2", args.sublist),
+    ):
+        if supplied is not None:
+            expected[key] = supplied
     outcome = service.mutate(task, lambda tasks: _matches_fields(tasks, task["taskId"], expected))
     print(f"✔ 云端已新增  {_version_label(outcome)}  {task['taskId']}")
     print(f"  内容: {content}")
@@ -505,6 +575,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     command = sub.add_parser("whoami", help="显示当前账号")
     command.set_defaults(func=cmd_whoami)
+    command = sub.add_parser("doctor", help="检查应用版本、凭证来源和云端鉴权")
+    command.set_defaults(func=cmd_doctor)
     command = sub.add_parser("export-creds", help="打印跨机部署用的 shell export 语句")
     command.set_defaults(func=cmd_export_creds)
     command = sub.add_parser("cats", help="列出分类")
@@ -527,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--due")
     command.add_argument("--remind")
     command.add_argument("--cat")
-    command.add_argument("--difficulty", type=int, choices=range(6), default=0)
+    command.add_argument("--difficulty", type=int, choices=range(6))
     command.add_argument("--sublist")
     command.add_argument("--no-parse", action="store_true")
     command.set_defaults(func=cmd_add)

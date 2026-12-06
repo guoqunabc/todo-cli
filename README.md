@@ -60,6 +60,7 @@ todo show <taskId>          # 看完整字段
 todo cats                   # 列分类
 todo inbox                  # 收件箱：未分类无日期的任务
 todo whoami                 # 当前账号（含来源标识：env / creds_file / LevelDB）
+todo doctor                 # 检查应用版本、凭证来源与云端鉴权
 todo export-creds           # 导出凭证为 shell export 语句（跨机部署用）
 ```
 
@@ -105,6 +106,14 @@ todo rm ORG1BT --force                   # 跳过确认
 todo review                              # 本周（完成 / 新增 / 完成率 / 拖延 / 长期挂着）
 todo review --month                      # 改成本月
 todo review --long-limit 20              # 「挂太久了」最多列 20 条
+```
+
+## 时区
+
+日期和提醒的解析、显示与筛选默认使用系统本地时区及其夏令时规则。VPS 可以用 IANA 时区名显式配置：
+
+```bash
+TODO_CLI_TZ=Asia/Shanghai todo today
 ```
 
 ---
@@ -164,40 +173,25 @@ todo review --long-limit 20              # 「挂太久了」最多列 20 条
 
 三种来源，优先级 **env > creds_file > LevelDB**：
 
-- **本地 Mac**：默认无 env，读 `~/.todo-cli-creds.json`——该文件由 Todo清单 应用启动时自动写入（应用代码已改造，每次 `main-todo-list-loaded` 事件触发时同步一份明文 JSON 含 `userId/token/userName`）。文件 `mode 600`，仅当前用户可读。
+- **本地 Mac**：未设置 env 时，读取已有的 `~/.todo-cli-creds.json`。文件包含 `userId`、`token` 和可选的 `userName`，权限设为 `0600`。
 - **VPS / 远程机**：设 `TODO_CLI_TOKEN` + `TODO_CLI_USER_ID`（可选 `TODO_CLI_USER_NAME`），CLI 就走 env 模式，不读其他来源。两个 env 只设一个会 fail-fast 报错（防止账号串）。
 - **LevelDB**：legacy fallback。应用改造前的旧版本会把 token 单独存 `localStorage.setItem('token', ...)`，改造后 token 进 `user` 对象（Chromium v8 wire format 编码，简单字节扫描读不到），所以这条路对当前应用版本失效——但保留代码以兼容未来回滚。
 
-`todo whoami` 输出里会显示当前来源（`env` / `creds_file` / `LevelDB`）。
+`todo doctor` 显示本机应用版本和凭证来源。使用 `creds_file` 时还会显示文件更新时间。它通过只读任务版本接口验证云端鉴权，失败时返回非零退出码，输出不含 token。升级或换机后可先运行此命令。
 
-## 应用改造（让 creds_file 自动落盘）
+## 旧版应用补丁
 
-`~/.todo-cli-creds.json` 由 Todo清单 应用启动时写入——前提是应用的 asar 资源包已经被改造过。本仓自带改造脚本，会优先识别新版 `app.asar`，并兼容旧版 `app-arm64.asar`：
+旧版补丁曾让应用在启动时写入凭证文件。Todo清单 macOS 4.1.0 和 4.1.1 包含原生依赖和归档完整性信息，现有重打包流程会丢失解包标记并破坏原厂签名。对这两个版本暂停使用脚本的写入模式。可以用只读模式检查补丁标记：
 
 ```bash
 # 检查应用是否已改造（只读，应用是否在跑都可查）
 python3 scripts/patch-asar.py --check
-# exit 0 = 已改造 / exit 2 = 未改造
-
-# 执行改造（应用必须先完全退出）
-python3 scripts/patch-asar.py
-# 备份会自动放到 ~/.cache/todo-cli/<asar 文件名>.bak.<ts>
-
-# 改造完启动应用，主窗口加载后 ~/.todo-cli-creds.json 自动生成
-todo whoami  # 应显示 (来源: creds_file ...)
 ```
-
-**什么时候需要重新跑改造**：
-- 首次部署
-- 用户在 Todo清单 应用里按了"检查更新"——新版 asar 覆盖了改造
-- 应用重装
-
-脚本幂等——已改造的 asar 不会重复打包。
 
 ## 跨机使用（VPS / 远程机）
 
 ```bash
-# 1. 在本地 Mac 上抓凭证（要求 Todo清单 应用已登录）
+# 1. 在本地 Mac 上导出已通过 doctor 检查的凭证
 todo export-creds > ~/.todo-cli.env
 
 # 2. 把凭证推到 VPS（仅文本，无二进制；权限 600）
@@ -211,7 +205,7 @@ ssh vps "git clone <repo> ~/todo-cli && ln -sf ~/todo-cli/todo.py ~/.local/bin/t
 ssh vps 'source ~/.todo-cli.env && todo today'
 ```
 
-**token 失效后**：回到 Mac 上重新登录 Todo清单，再运行 `todo export-creds > ~/.todo-cli.env` 并重新传到远程机器。
+VPS 上的 token 失效后，先在 Mac 用 `todo doctor` 确认有有效凭证，再重新导出并拷贝到 VPS。
 
 ## 缓存
 
@@ -221,7 +215,7 @@ ssh vps 'source ~/.todo-cli.env && todo today'
 
 全量同步会比较拉取前后的服务端版本。只有两个版本相同，才会保存快照；同步期间若其他设备持续写入，CLI 会重试，仍不稳定时明确报错，不会把旧列表标成最新版本。
 
-写操作收到服务端确认后，会拉取稳定快照核验目标字段。缓存刷新失败时，CLI 会明确区分“云端已提交”和“本地状态尚未核验”。写请求响应丢失时不会直接重放，而是先查询远端状态，避免重复新增。
+写操作收到服务端确认后，会拉取稳定快照核验目标字段。新增时也核验显式填写的描述、重要程度和子任务。缓存刷新失败时，CLI 会明确区分“云端已提交”和“本地状态尚未核验”。写请求响应丢失、截断或无法解码时，CLI 先查询远端状态，避免重复新增。
 
 ## 测试
 
@@ -230,7 +224,7 @@ cd ~/Projects/todo-cli
 python3 -m unittest discover -s tests -v
 ```
 
-当前 57 个用例覆盖中文时间解析、子任务、asar 注入、凭证 fail-fast、账号缓存隔离、原子写入、同步版本竞态、HTTP 重试策略、畸形写响应核验、写后状态核验和删除语义。测试只使用标准库 `unittest`。
+测试覆盖中文时间解析、夏令时边界、凭证诊断、子任务、asar 注入、缓存隔离、同步版本竞态、HTTP 重试、异常写响应及写后状态核验。测试使用标准库 `unittest`。
 
 设计原则、API 通道和字段语义详见 [docs/architecture.md](docs/architecture.md)。
 

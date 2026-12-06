@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import string
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .cache import SnapshotCache
 from .client import AmbiguousWriteError, ApiError, ProtocolError, TodoClient
 from .credentials import Credentials
 
 
-TZ_LOCAL = datetime.now(timezone.utc).astimezone().tzinfo
 _BASE62 = string.ascii_letters + string.digits
 
 
@@ -217,9 +218,24 @@ def gen_task_id(user_id: int) -> str:
     return f"tid_{user_id}{random_part}_{int(time.time() * 1000)}"
 
 
+def local_timezone() -> ZoneInfo | None:
+    """Use the configured IANA zone, or let datetime use the system's local rules."""
+    name = os.environ.get("TODO_CLI_TZ")
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise InputError(
+            f"无法加载 TODO_CLI_TZ 指定的时区: {name!r}",
+            "请指定有效的 IANA 时区，如 Asia/Shanghai，或取消设置以使用系统时区",
+        ) from exc
+
+
 def parse_due(value: str) -> int:
     value = value.strip()
-    today = datetime.now(TZ_LOCAL).replace(hour=0, minute=0, second=0, microsecond=0)
+    zone = local_timezone()
+    today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     try:
         if value in ("today", "今天"):
             due = today
@@ -228,7 +244,7 @@ def parse_due(value: str) -> int:
         elif re.fullmatch(r"[+-]\d+", value):
             due = today + timedelta(days=int(value))
         elif re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", value):
-            due = datetime.strptime(value.replace("/", "-"), "%Y-%m-%d").replace(tzinfo=TZ_LOCAL)
+            due = datetime.strptime(value.replace("/", "-"), "%Y-%m-%d").replace(tzinfo=zone)
         elif re.fullmatch(r"\d{1,2}[-/]\d{1,2}", value):
             month, day = (int(part) for part in re.split(r"[-/]", value))
             due = today.replace(month=month, day=day)
@@ -253,7 +269,7 @@ _WEEKDAY_NAMES = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "�
 
 
 def _parse_chinese_datetime(text: str, now: datetime) -> tuple[str, int, int]:
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     base_date: datetime | None = None
     has_time = False
     hour, minute = 0, 0
@@ -336,20 +352,21 @@ def _parse_chinese_datetime(text: str, now: datetime) -> tuple[str, int, int]:
 
 def parse_remind(value: str, base_due_ms: int = 0) -> int:
     value = value.strip()
-    now = datetime.now(TZ_LOCAL)
+    zone = local_timezone()
+    now = datetime.now(zone)
     try:
         iso_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})", value)
         if iso_match:
             date_text, hour, minute = iso_match.groups()
             reminder = datetime.strptime(date_text, "%Y-%m-%d").replace(
-                hour=int(hour), minute=int(minute), tzinfo=TZ_LOCAL,
+                hour=int(hour), minute=int(minute), tzinfo=zone,
             )
             return int(reminder.timestamp() * 1000)
         hour_match = re.fullmatch(r"(\d{1,2}):(\d{2})", value)
         if hour_match:
             hour, minute = (int(part) for part in hour_match.groups())
             if base_due_ms:
-                base = datetime.fromtimestamp(base_due_ms / 1000, TZ_LOCAL)
+                base = datetime.fromtimestamp(base_due_ms / 1000, zone)
                 reminder = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
             else:
                 reminder = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -388,13 +405,13 @@ def find_task(tasks: list[dict], query: str) -> dict:
 def fmt_time(milliseconds: int) -> str:
     if not milliseconds:
         return ""
-    return datetime.fromtimestamp(milliseconds / 1000, TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(milliseconds / 1000, local_timezone()).strftime("%Y-%m-%d %H:%M")
 
 
 def fmt_date(milliseconds: int) -> str:
     if not milliseconds:
         return ""
-    return datetime.fromtimestamp(milliseconds / 1000, TZ_LOCAL).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(milliseconds / 1000, local_timezone()).strftime("%Y-%m-%d")
 
 
 def short_id(task_id: str) -> str:
@@ -407,17 +424,21 @@ def is_active(task: dict) -> bool:
 
 
 def day_range(when: datetime) -> tuple[int, int]:
-    start = when.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = when.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     end = start + timedelta(days=1)
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
-def _parse_sublist(value: str | None) -> list[tuple[bool, str]]:
+def _parse_sublist(
+    value: str | None, *, collapse_whitespace: bool = True,
+) -> list[tuple[bool, str]]:
     if not value:
         return []
     items: list[tuple[bool, str]] = []
     for match in re.finditer(r"-\s*\[([ xX])\]\s*(.*?)(?=\[end\]|$)", value, re.S):
-        title = re.sub(r"\s+", " ", match.group(2)).strip()
+        title = match.group(2).strip()
+        if collapse_whitespace:
+            title = re.sub(r"\s+", " ", title)
         if title:
             items.append((match.group(1).lower() == "x", title))
     return items

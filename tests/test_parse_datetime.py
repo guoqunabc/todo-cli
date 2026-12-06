@@ -6,14 +6,21 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 # 让 tests/ 能 import 上层 todo.py
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from todo import _parse_chinese_datetime  # type: ignore[import-not-found] # noqa: E402
+from todo_cli import cli
+from todo_cli.domain import InputError, day_range, fmt_date, fmt_time, local_timezone, parse_due, parse_remind
 
 
 TZ = timezone(timedelta(hours=8))
@@ -128,6 +135,72 @@ class ParseChineseDatetimeTest(unittest.TestCase):
     def test_24h_time_keeps_value(self):
         # "晚上 21:30" 不应再 +12 = 33:30
         self.assertParse("晚上 21:30 X", "X", "2026-05-06", "2026-05-06 21:30")
+
+
+class TimezoneTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "America/Los_Angeles"})
+    def test_day_range_uses_both_midnight_offsets(self):
+        zone = local_timezone()
+        for month, day, expected_hours in ((3, 8, 23), (11, 1, 25)):
+            with self.subTest(month=month, day=day):
+                start, end = day_range(datetime(2026, month, day, 12, tzinfo=zone))
+                self.assertEqual(end - start, expected_hours * 3_600_000)
+                self.assertEqual(start, parse_due(f"2026-{month:02d}-{day:02d}"))
+
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "America/Los_Angeles"})
+    def test_reminder_uses_offset_at_scheduled_time(self):
+        due = parse_due("2026-03-08")
+        expected = int(datetime(2026, 3, 8, 10, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        self.assertEqual(parse_remind("03:30", due), expected)
+        self.assertEqual(parse_remind("2026-03-08 03:30"), expected)
+        self.assertEqual(fmt_time(expected), "2026-03-08 03:30")
+        now = datetime(2026, 3, 7, 12, tzinfo=local_timezone())
+        self.assertEqual(_parse_chinese_datetime("明天 03:30 提醒", now), ("提醒", due, expected))
+
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "America/Los_Angeles"})
+    def test_overdue_counts_calendar_dates_after_short_day(self):
+        service = mock.Mock()
+        service.snapshot_fetch.return_value = [
+            {"taskId": "test", "taskContent": "过期待办", "todoTime": parse_due("2026-03-08")},
+        ]
+        stdout = StringIO()
+        with (
+            mock.patch.object(cli, "datetime", wraps=datetime) as clock,
+            mock.patch.object(cli, "get_service", return_value=service),
+            mock.patch.object(cli, "_categories", return_value={}),
+            redirect_stdout(stdout),
+        ):
+            clock.now.return_value = datetime(2026, 3, 9, 12, tzinfo=local_timezone())
+            cli.main(["overdue"])
+        self.assertIn("过期待办  ⏳ 1 天", stdout.getvalue())
+
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "Asia/Shanghai"})
+    def test_date_and_display_use_configured_timezone(self):
+        due = parse_due("2026-06-01")
+        expected = int(datetime(2026, 5, 31, 16, tzinfo=timezone.utc).timestamp() * 1000)
+        self.assertEqual(due, expected)
+        self.assertEqual(fmt_date(due), "2026-06-01")
+
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "Invalid/Zone"})
+    def test_invalid_timezone_has_configuration_error(self):
+        with self.assertRaisesRegex(InputError, "TODO_CLI_TZ"):
+            parse_due("2026-06-01")
+
+    def test_system_timezone_retains_dst_rules_without_override(self):
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                "from todo_cli.domain import parse_due\n"
+                "print(parse_due('2026-03-09') - parse_due('2026-03-08'))",
+            ],
+            cwd=Path(__file__).resolve().parent.parent,
+            env={**os.environ, "TZ": "America/Los_Angeles", "TODO_CLI_TZ": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(int(result.stdout), 23 * 3_600_000)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,59 @@ class CliMutationTest(unittest.TestCase):
         self.assertIn("缓存刷新失败", stderr.getvalue())
         service.mutate.assert_called_once()
 
+    def test_add_verifies_each_explicit_field(self):
+        args = cli.build_parser().parse_args([
+            "add", "买牛奶", "--no-parse",
+            "--describe", "无糖", "--difficulty", "0",
+            "--sublist", "- [x]选品牌[end] -- [ ]结账",
+        ])
+        service = mock.Mock()
+        service.credentials = Credentials("token", 7, source="test")
+
+        def mutate(task, verify):
+            remote = dict(task, standbyStr2="- [x] 选品牌 [end] - [ ] 结账")
+            self.assertTrue(verify([remote]))
+            for field in ("taskDescribe", "snowAssess", "standbyStr2"):
+                with self.subTest(field=field):
+                    self.assertFalse(verify([{k: v for k, v in remote.items() if k != field}]))
+            self.assertFalse(verify([dict(remote, taskDescribe="全糖")]))
+            self.assertFalse(verify([dict(remote, snowAssess=False)]))
+            self.assertFalse(verify([dict(remote, snowAssess=1)]))
+            self.assertFalse(verify([dict(remote, standbyStr2="- [ ]选品牌[end] - [ ]结账")]))
+            self.assertFalse(verify([dict(remote, standbyStr2="- [x]选 品牌[end] - [ ]结账")]))
+            return MutationOutcome(task["taskId"], 4, True)
+
+        service.mutate.side_effect = mutate
+        with (
+            mock.patch.object(cli, "get_service", return_value=service),
+            redirect_stdout(io.StringIO()),
+        ):
+            args.func(args)
+        service.mutate.assert_called_once()
+
+    def test_add_preserves_omitted_defaults_and_accepts_empty_text_returned_as_null(self):
+        args = cli.build_parser().parse_args([
+            "add", "买牛奶", "--no-parse", "--describe", "", "--sublist", "",
+        ])
+        service = mock.Mock()
+        service.credentials = Credentials("token", 7, source="test")
+
+        def mutate(task, verify):
+            self.assertEqual(task["snowAssess"], 0)
+            remote = dict(task, taskDescribe=None, standbyStr2=None)
+            del remote["snowAssess"]
+            self.assertTrue(verify([remote]))
+            self.assertFalse(verify([dict(remote, standbyStr2="- [ ]结账")]))
+            return MutationOutcome(task["taskId"], 4, True)
+
+        service.mutate.side_effect = mutate
+        with (
+            mock.patch.object(cli, "get_service", return_value=service),
+            redirect_stdout(io.StringIO()),
+        ):
+            args.func(args)
+        service.mutate.assert_called_once()
+
     def test_rm_sets_all_server_delete_semantics(self):
         original = {"taskId": "t1", "taskContent": "旧任务", "delete": False}
         captured = {}

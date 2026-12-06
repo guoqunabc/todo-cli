@@ -47,7 +47,7 @@ def load_credentials():
 {"userId": 1234567, "token": "...", "userName": "..."}
 ```
 
-**来源**：应用 `background.js` 的 `qe()` 函数（main 进程，读 renderer LocalStorage 的 user 对象）尾部被注入了 `fs.writeFileSync` 调用；`main-todo-list-loaded` ipc 事件回调里也插入了一次 `qe()` 触发——应用启动 / 主页加载完成时必定写一次。
+**历史来源**：旧版补丁在应用的 `background.js` 写入本地凭证文件，并在 `main-todo-list-loaded` 事件中触发。原厂应用启动时不会刷新该文件。
 
 **改造前 / 后差异**：
 - 改造前：应用把 token 单独存 `localStorage.setItem('token', '<32-hex>')`，CLI 用 LevelDB 字节扫描读到
@@ -59,9 +59,7 @@ def load_credentials():
 1. `qe()` 函数内 `return e&&e.userId}catch` 之前——任何 qe() 调用都触发写文件
 2. `ipcMain.on("main-todo-list-loaded", ...)` 回调早期——保证应用启动必经
 
-**改造脚本**：`scripts/patch-asar.py`（幂等，应用更新后重跑即恢复）。常用：
-- `python3 scripts/patch-asar.py --check`：纯只读检查（应用在跑也可查），exit 0 = 已改造 / 2 = 未改造
-- `python3 scripts/patch-asar.py`：执行改造（要求应用先完全退出），自动备份原 asar
+**补丁检查**：`python3 scripts/patch-asar.py --check` 只读检查归档中的补丁标记。退出码 0 表示已改造，2 表示无当前补丁或只含旧版补丁。
 
 ### 3. LevelDB 模式（legacy fallback）
 
@@ -71,25 +69,13 @@ def load_credentials():
 - 编码：UTF-16 LE + 1 字节 type 前缀，UTF-16 字符**从奇数偏移开始**
 - 策略：raw bytes 上找 `'"token":"'.encode('utf-16-le')`，按奇偶对齐 decode 窗口，括号配对补成 JSON 对象
 
-### 子命令：`todo export-creds`
+### 子命令：`todo doctor` 与 `todo export-creds`
 
-打印当前凭证为 shell `export TODO_CLI_*=...` 语句，便于推到 VPS（`todo export-creds > ~/.todo-cli.env` 再 scp）。
+`todo doctor` 显示应用版本、凭证来源及文件更新时间，并通过只读接口验证云端鉴权。`todo export-creds` 打印当前凭证的 shell `export TODO_CLI_*=...` 语句，便于部署到 VPS。
 
-### token 失效处理
+### 应用更新后的凭证检查
 
-token 失效后，重新登录 Todo清单并再次导出凭证。不要把凭证文件、环境变量文件或调试探针提交到版本库。
-
-### ⚠️ 应用更新的脆弱点
-
-应用更新后，新版 asar 会覆盖改造，creds_file 不再写入——CLI 本地路径立即断（env 路径不受影响，远程机器仍能跑）。补救：
-
-```bash
-# 完全退出应用后
-python3 scripts/patch-asar.py
-# 启动应用，验证 ~/.todo-cli-creds.json 重新出现
-```
-
-如果上游应用更新改了 background.js 的关键 anchor 字符串（`return e&&e.userId}catch...` 或 `console.log("🎯 收到渲染进程通知...")`），脚本会报"anchor 出现 N 次（应为 1）"——需要重新分析 background.js 找新的注入点，更新 `scripts/patch-asar.py` 里的 `ANCHOR_1` / `ANCHOR_2` 常量。
+应用更新会带回原厂归档。已有凭证的有效性以 `todo doctor` 为准。macOS 4.1.0 和 4.1.1 均含原生依赖和归档完整性信息。当前补丁的重打包会丢失解包标记，替换归档还会破坏原厂签名。对这两个版本暂停使用脚本的写入模式。
 
 ## 数据库（仅供参考，正常不直接读写）
 
@@ -155,9 +141,9 @@ tasksJson=<JSON.stringify([task,...])>
 
 - 读请求遇到网络错误或 5xx 可指数退避重试；`syncPushData` 不自动重放
 - 服务端 ack 必须唯一匹配目标 `taskId` 且 `succeed=true`
-- ack 成功后全量拉取稳定快照，按本次修改字段核验远端状态
+- ack 成功后全量拉取稳定快照，按本次修改字段核验远端状态。新增时也核验显式填写的描述、重要程度和子任务。
 - ack 成功但缓存刷新失败时，命令仍报告“云端已提交”，同时使旧缓存失效并输出警告
-- 写请求响应丢失时先查询远端；目标状态已经出现则视为成功，否则报告“结果未知”，不盲目重试
+- 写请求响应丢失、截断或无法解码时先查询远端；目标状态已经出现则视为成功，否则报告“结果未知”，不盲目重试
 
 ### 已知不规则点
 

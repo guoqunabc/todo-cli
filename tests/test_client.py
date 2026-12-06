@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import unittest
+from http.client import IncompleteRead
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
-from todo_cli.client import AmbiguousWriteError, TodoClient
+from todo_cli.client import AmbiguousWriteError, ProtocolError, TodoClient
 from todo_cli.credentials import Credentials
+from todo_cli.domain import TodoService
 
 
 class FakeResponse:
@@ -60,6 +62,30 @@ class TodoClientTest(unittest.TestCase):
         self.assertEqual(version, 10)
         self.assertEqual(urlopen.call_count, 2)
 
+    def test_read_request_retries_incomplete_body(self):
+        truncated = FakeResponse(None)
+        truncated.read = mock.Mock(side_effect=IncompleteRead(b"partial", 10))
+        valid = FakeResponse({"ret": True, "data": {"maxVersion": 11}})
+        with mock.patch(
+            "todo_cli.client.urllib.request.urlopen", side_effect=[truncated, valid],
+        ) as urlopen:
+            self.assertEqual(self.client.get_current_version(), 11)
+
+        self.assertEqual(urlopen.call_count, 2)
+        self.sleeper.assert_called_once_with(0.5)
+
+    def test_read_request_rejects_invalid_utf8(self):
+        response = FakeResponse(None)
+        response.payload = b"\xff"
+        with mock.patch(
+            "todo_cli.client.urllib.request.urlopen", return_value=response,
+        ) as urlopen:
+            with self.assertRaises(ProtocolError):
+                self.client.get_current_version()
+
+        urlopen.assert_called_once()
+        self.sleeper.assert_not_called()
+
     def test_write_request_is_not_automatically_replayed(self):
         with mock.patch(
             "todo_cli.client.urllib.request.urlopen",
@@ -82,13 +108,54 @@ class TodoClientTest(unittest.TestCase):
 
         urlopen.assert_called_once()
 
+    def test_unreadable_write_response_is_ambiguous_without_replay(self):
+        truncated = FakeResponse(None)
+        truncated.read = mock.Mock(side_effect=IncompleteRead(b"partial", 10))
+        invalid_encoding = FakeResponse(None)
+        invalid_encoding.payload = b"\xff"
+        for response in (truncated, invalid_encoding):
+            with (
+                self.subTest(response=response),
+                mock.patch(
+                    "todo_cli.client.urllib.request.urlopen", return_value=response,
+                ) as urlopen,
+            ):
+                with self.assertRaises(AmbiguousWriteError):
+                    self.client.push_tasks([{"taskId": "t1"}])
+                urlopen.assert_called_once()
+
+        self.sleeper.assert_not_called()
+
+    def test_unreadable_write_response_can_be_reconciled_by_service(self):
+        unreadable = FakeResponse(None)
+        unreadable.payload = b"\xff"
+        version = FakeResponse({"ret": True, "data": {"maxVersion": 11}})
+        task = {"taskId": "t1"}
+        tasks = FakeResponse({"ret": True, "data": {"list": [task]}})
+        service = TodoService(self.client.credentials, client=self.client, cache=mock.Mock())
+
+        with mock.patch(
+            "todo_cli.client.urllib.request.urlopen",
+            side_effect=[unreadable, version, tasks, version],
+        ) as urlopen:
+            outcome = service.mutate(task, lambda remote: task in remote)
+
+        paths = [call.args[0].selector.partition("?")[0] for call in urlopen.call_args_list]
+        self.assertEqual(paths, [
+            "/todoList/syncPushData",
+            "/todoList/getCurrentVersion",
+            "/todoList/syncGetData",
+            "/todoList/getCurrentVersion",
+        ])
+        self.assertTrue(outcome.verified)
+        self.assertTrue(outcome.recovered_from_ambiguous)
+
     def test_task_list_rejects_non_object_elements(self):
         with mock.patch.object(
             self.client,
             "request",
             return_value={"list": [{"taskId": "t1"}, "broken"]},
         ):
-            from todo_cli.client import ProtocolError
             with self.assertRaises(ProtocolError):
                 self.client.get_tasks()
 

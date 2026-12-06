@@ -68,5 +68,23 @@ class CredentialsTest(unittest.TestCase):
             credentials._load_from_creds_file(self.creds_path)
 
 
+    def test_credential_file_reports_modification_time(self):
+        self.creds_path.write_text(json.dumps({"token": "abc", "userId": 7}))
+        self.creds_path.chmod(0o600)
+        modified = 1_768_000_000
+        os.utime(self.creds_path, (modified, modified))
+
+        loaded = credentials._load_from_creds_file(self.creds_path)
+        self.assertEqual(loaded.source, "creds_file")
+        self.assertEqual(loaded.file_mtime, modified)
+
+    def test_dangling_symlink_is_rejected(self):
+        self.creds_path.symlink_to(self.creds_path.with_name("missing.json"))
+
+        with self.assertRaisesRegex(CredentialError, "符号链接"):
+            credentials._load_from_creds_file(self.creds_path)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

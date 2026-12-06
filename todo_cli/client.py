@@ -9,6 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 
 from .credentials import Credentials
@@ -92,9 +93,11 @@ class TodoClient:
             try:
                 request = urllib.request.Request(url, data=encoded_body, method="POST")
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    raw = response.read().decode()
+                    raw = response.read()
                 try:
-                    payload = json.loads(raw)
+                    payload = json.loads(raw.decode("utf-8"))
+                except UnicodeDecodeError as exc:
+                    raise ProtocolError("服务端响应不是有效的 UTF-8") from exc
                 except json.JSONDecodeError as exc:
                     raise ProtocolError("服务端返回非 JSON", "API 可能已经升级") from exc
                 return self._unwrap(payload, path)
@@ -109,7 +112,7 @@ class TodoClient:
                 if exc.code < 500:
                     raise ApiError(f"HTTP {exc.code} 错误: {exc.reason}") from exc
                 last_error = exc
-            except (URLError, socket.timeout, ConnectionError) as exc:
+            except (URLError, socket.timeout, ConnectionError, IncompleteRead) as exc:
                 last_error = exc
 
             if not retryable:
@@ -138,7 +141,7 @@ class TodoClient:
             if code == 100:
                 raise AuthError(
                     "token 已失效（账号在其他设备登出或修改密码）",
-                    "重新打开 Todo清单 应用登录一次",
+                    "运行 todo doctor 检查凭证来源，更新对应来源的凭证",
                 )
             raise ApiError(f"API 失败 [code={code}]: {message}", f"请求路径: {path}")
         if "data" not in payload:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ class Credentials:
     user_id: int
     user_name: str = ""
     source: str = ""
+    file_mtime: float | None = None
 
     @property
     def token_fingerprint(self) -> str:
@@ -36,17 +38,24 @@ class Credentials:
         return hashlib.sha256(self.token.encode()).hexdigest()[:16]
 
 
-def _validate(token: object, user_id: object, user_name: object, source: str) -> Credentials:
+def _validate(
+    token: object,
+    user_id: object,
+    user_name: object,
+    source: str,
+    *,
+    file_mtime: float | None = None,
+) -> Credentials:
     if not isinstance(token, str) or not token.strip():
         raise CredentialError(f"{source} 中缺少合法 token")
     try:
         uid = int(user_id)
-    except (TypeError, ValueError) as exc:
-        raise CredentialError(f"{source} 中的 userId 不是合法数字: {user_id!r}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CredentialError(f"{source} 中的 userId 不是合法数字") from exc
     if uid <= 0:
         raise CredentialError(f"{source} 中的 userId 必须大于 0: {uid}")
     name = user_name if isinstance(user_name, str) else ""
-    return Credentials(token=token, user_id=uid, user_name=name, source=source)
+    return Credentials(token, uid, name, source, file_mtime)
 
 
 def _load_from_env() -> Credentials | None:
@@ -65,29 +74,39 @@ def _load_from_env() -> Credentials | None:
 
 def _load_from_creds_file(path: Path | None = None) -> Credentials | None:
     path = path or CREDS_FILE
-    if not path.exists() and not path.is_symlink():
-        return None
     if path.is_symlink():
         raise CredentialError(f"凭证文件不能是符号链接: {path}")
+    extra_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-    except OSError as exc:
-        raise CredentialError(f"无法检查凭证文件: {path}", str(exc)) from exc
-    if mode & 0o077:
-        raise CredentialError(
-            f"凭证文件权限过宽: {oct(mode)}",
-            f"执行 chmod 600 {path}",
-        )
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        with open(
+            path, encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags | extra_flags),
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise CredentialError(f"凭证路径必须是普通文件: {path}")
+            mode = stat.S_IMODE(info.st_mode)
+            if mode & 0o077:
+                raise CredentialError(
+                    f"凭证文件权限过宽: {oct(mode)}",
+                    f"执行 chmod 600 {path}",
+                )
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ELOOP:
+            raise CredentialError(f"凭证文件不能是符号链接: {path}") from exc
         raise CredentialError(
             f"凭证文件已存在但无法读取: {path}",
-            "重新启动已改造的 Todo清单 应用，让它生成完整凭证",
+            "检查凭证文件，或设置 TODO_CLI_TOKEN + TODO_CLI_USER_ID",
         ) from exc
     if not isinstance(data, dict):
         raise CredentialError(f"凭证文件格式错误，应为 JSON 对象: {path}")
-    return _validate(data.get("token"), data.get("userId"), data.get("userName", ""), "creds_file")
+    return _validate(
+        data.get("token"), data.get("userId"), data.get("userName", ""), "creds_file",
+        file_mtime=info.st_mtime,
+    )
 
 
 def _extract_object_around(text: str, hit: int) -> dict | None:
@@ -171,7 +190,7 @@ def _load_from_leveldb(path: Path | None = None) -> Credentials:
     if not best:
         raise CredentialError(
             "未在 LocalStorage 中找到 token",
-            "打开 Todo清单 应用重新登录，或修复 creds_file 改造",
+            "提供有效的 ~/.todo-cli-creds.json，或设置 TODO_CLI_TOKEN + TODO_CLI_USER_ID",
         )
     return _validate(best.get("token"), best.get("userId"), best.get("userName", ""), "LevelDB")
 
