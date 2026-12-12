@@ -63,7 +63,7 @@ class ParseChineseDatetimeTest(unittest.TestCase):
     # ----- 周 X / 下周 X -----
     def test_next_week(self):
         # NOW=周三，下周三 = 5-13
-        self.assertParse("下周三 GR 对齐", "GR 对齐", "2026-05-13")
+        self.assertParse("下周三 项目讨论", "项目讨论", "2026-05-13")
 
     def test_this_week_future_day(self):
         # NOW=周三，"周五" = 本周五 5-08
@@ -108,7 +108,7 @@ class ParseChineseDatetimeTest(unittest.TestCase):
 
     def test_period_only_no_time(self):
         # "明天上午"无具体时刻 → 默认 09:00
-        self.assertParse("明天上午开 GR", "开 GR", "2026-05-07", "2026-05-07 09:00")
+        self.assertParse("明天上午开例会", "开例会", "2026-05-07", "2026-05-07 09:00")
 
     # ----- 隐含时段（关键 case） -----
     def test_today_evening_implies_pm(self):

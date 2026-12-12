@@ -8,9 +8,8 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-
 
 LOCAL_STORAGE_DIR = Path.home() / "Library/Application Support/todo-list/Local Storage/leveldb"
 CREDS_FILE = Path.home() / ".todo-cli-creds.json"
@@ -26,7 +25,7 @@ class CredentialError(RuntimeError):
 
 @dataclass(frozen=True)
 class Credentials:
-    token: str
+    token: str = field(repr=False)
     user_id: int
     user_name: str = ""
     source: str = ""
@@ -79,7 +78,8 @@ def _load_from_creds_file(path: Path | None = None) -> Credentials | None:
     extra_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         with open(
-            path, encoding="utf-8",
+            path,
+            encoding="utf-8",
             opener=lambda name, flags: os.open(name, flags | extra_flags),
         ) as stream:
             info = os.fstat(stream.fileno())
@@ -104,7 +104,10 @@ def _load_from_creds_file(path: Path | None = None) -> Credentials | None:
     if not isinstance(data, dict):
         raise CredentialError(f"凭证文件格式错误，应为 JSON 对象: {path}")
     return _validate(
-        data.get("token"), data.get("userId"), data.get("userName", ""), "creds_file",
+        data.get("token"),
+        data.get("userId"),
+        data.get("userName", ""),
+        "creds_file",
         file_mtime=info.st_mtime,
     )
 
@@ -135,7 +138,7 @@ def _extract_object_around(text: str, hit: int) -> dict | None:
             depth -= 1
             if depth == 0:
                 try:
-                    value = json.loads(text[open_idx:index + 1])
+                    value = json.loads(text[open_idx : index + 1])
                 except json.JSONDecodeError:
                     return None
                 return value if isinstance(value, dict) else None

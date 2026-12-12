@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import todo  # type: ignore[import-not-found] # noqa: E402
@@ -31,6 +33,7 @@ class SubtasksTest(unittest.TestCase):
 
         self.assertEqual(_sublist_progress(raw), "[2/3]")
 
+    @mock.patch.dict(os.environ, {"TODO_CLI_TZ": "Asia/Shanghai"})
     def test_render_table_can_expand_subtasks(self):
         task = {
             "taskId": "tid_1234567ABC123_1782721032769",

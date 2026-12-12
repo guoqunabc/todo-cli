@@ -67,7 +67,6 @@ class CredentialsTest(unittest.TestCase):
         with self.assertRaises(CredentialError):
             credentials._load_from_creds_file(self.creds_path)
 
-
     def test_credential_file_reports_modification_time(self):
         self.creds_path.write_text(json.dumps({"token": "abc", "userId": 7}))
         self.creds_path.chmod(0o600)

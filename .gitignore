@@ -8,3 +8,14 @@ snapshot.json
 *.asar
 *.bak.*
 token-probe/
+categories.json
+.todo-cli.env
+.env.*
+.venv/
+.ruff_cache/
+.pytest_cache/
+*.db
+*.db-*
+op-*.json
+bk-*.json
+*.jsonl

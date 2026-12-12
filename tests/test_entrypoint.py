@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import sys
 import unittest
@@ -10,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from todo_cli import cli
+from todo_cli import __version__, cli
 from todo_cli.client import ApiError, AuthError, TransportError
 from todo_cli.credentials import CredentialError, Credentials
 
@@ -19,6 +20,20 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class EntrypointTest(unittest.TestCase):
+    def test_version_from_both_entrypoints_is_local(self):
+        for entry in (["todo.py"], ["-m", "todo_cli"]):
+            for flags in (["--version"], ["--json", "--version"], ["--version", "--json"]):
+                with self.subTest(entry=entry, flags=flags):
+                    result = subprocess.run(
+                        [sys.executable, *entry, *flags], cwd=ROOT, capture_output=True, text=True, check=True,
+                    )
+                    if "--json" in flags:
+                        self.assertEqual(json.loads(result.stdout), {
+                            "ok": True, "command": "version", "version": __version__, "warnings": [],
+                        })
+                    else:
+                        self.assertEqual(result.stdout.strip(), f"todo-cli {__version__}")
+
     def test_help_does_not_require_credentials_or_network(self):
         result = subprocess.run(
             [sys.executable, str(ROOT / "todo.py"), "--help"],

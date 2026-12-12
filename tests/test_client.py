@@ -59,6 +59,7 @@ class TodoClientTest(unittest.TestCase):
         ) as urlopen:
             version = self.client.get_current_version()
 
+        self.assertTrue(error.closed)
         self.assertEqual(version, 10)
         self.assertEqual(urlopen.call_count, 2)
 
