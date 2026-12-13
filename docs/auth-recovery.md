@@ -22,11 +22,11 @@ todo auth events --limit 10 --json
 | `protocol` / `api` | 检查服务端响应及接口兼容性，不应据此认定令牌已经过期。 |
 | `offline_cache` | 缓存缺失、权限不安全、过旧格式或身份不符。不要修改快照，联网并核对账号后重新刷新。 |
 
-**观测记录只反映这台机器上发生的调用。** 正常联网命令按最后的接口结果更新记录，不新增定时请求。预览、离线查询和仅查询本地状态不会更新观测时间。`first_seen`、`last_success`、`last_failure`、`longest_gap` 等采用毫秒。顶层是账号历史，`current_credential` 是当前凭证连续使用期。文件修改时间、观测间隔都不能推算令牌签发或到期时间。
+**观测记录只反映这台机器上发生的调用。** 普通联网命令按最后的接口结果更新记录。最后一次响应为 429 时不更新授权观测。预览、离线查询和本机状态查询也不更新观测时间。`first_seen`、`last_success`、`last_failure`、`longest_gap` 等采用毫秒。顶层是账号历史，`current_credential` 是当前凭证连续使用期。文件修改时间、观测间隔都不能推算令牌签发或到期时间。
 
 ## 2. 绑定账号和恢复访问
 
-首次成功联网后，CLI 默认绑定该用户 ID。再次运行若读到其他账号，命令会拒绝继续。建议自动化环境额外配置 `TODO_CLI_EXPECT_USER_ID`，首次运行也能检查目标。云端若提供 `userId` 会一并核对；不返回该字段时，版本接口只能证明请求通过鉴权。
+首次正常联网成功后，CLI 默认绑定该用户 ID。预览不建立绑定。再次运行若读到其他账号，命令会拒绝继续。建议自动化环境额外配置 `TODO_CLI_EXPECT_USER_ID`，首次运行也能检查目标。CLI 会核对版本响应和任务快照中的 `userId`（如有）。分类响应和写入回执不提供同等的账号校验。
 
 ```bash
 todo auth configure --source creds_file --dry-run
@@ -35,7 +35,7 @@ todo auth configure --source env --switch --user-id 42 --dry-run
 todo auth logout --dry-run
 ```
 
-- `auto` 优先使用完整的环境变量，否则读取凭证文件。未绑定的旧安装保留旧版兼容入口。绑定后不再回退到旧版客户端数据。显式选 `env` 或 `creds_file` 时只使用指定来源。
+- `auto` 先读环境变量。两项都未设置才读文件；缺一项、值为空或文件无效均停止。普通命令仅在未绑定且文件不存在时尝试旧版 LevelDB。`configure` 不尝试 LevelDB。指定来源时不回退。
 - `--switch` 必须指定目标 `--user-id`，示例中的 42 需换成真实目标 ID。若设置了 `TODO_CLI_EXPECT_USER_ID`，也必须一致。不同账号的历史、通知与批次不混用。
 - `logout` 只停用本机 CLI，并关闭离线授权。它不删除本机文件、钥匙串项目或云端任务，也不会注销其他设备。重新启用请运行 `configure` 或 `recover`。
 
@@ -66,7 +66,7 @@ todo review --offline
 todo auth offline --disable --dry-run
 ```
 
-`--offline` 支持任务查询、分类、回顾和 `sub list`。它与 `--refresh` 互斥，绝不联网，也不能提交变更。输出会标出快照时间和过期风险。JSON 的 `snapshot.saved_at` 是 Unix 秒，`age_seconds` 是快照年龄，时间戳代表本地快照写入时刻。
+日程的 `--offline` 支持任务查询、分类、回顾和 `sub list`。即使只查分类，也需要有效的任务快照。它与 `--refresh` 互斥，绝不联网，也不能提交变更。输出会标出快照时间和过期风险。JSON 的 `snapshot.saved_at` 是 Unix 秒，`age_seconds` 是快照年龄，时间戳代表本地快照写入时刻。
 
 离线授权要求账号、服务地址和凭证指纹匹配，并检查缓存目录和文件权限。更换凭证或重新绑定后，需重新授权并刷新。断网时无法获知远端注销，服务器授权异常不会抹除事先授予的本机查看权限。共享设备请停用离线访问，并保护操作系统账号。
 

@@ -39,7 +39,7 @@ export PATH="$HOME/.local/bin:$PATH"
 todo --help
 ```
 
-也可以始终在仓库根目录用 `python3 -m todo_cli` 代替 `todo`。升级时在原仓库执行 `git pull --ff-only`，再用 `todo --version` 检查版本。
+也可以始终在仓库根目录用 `python3 -m todo_cli` 代替 `todo`。从 Git 克隆安装时，在工作区干净的原仓库执行 `git pull --ff-only`。源码副本没有 Git 历史，不能直接拉取。用 `todo --version` 检查实际入口。
 
 ## 连接自己的账号
 
@@ -50,16 +50,16 @@ todo --help
 | 环境变量 | 由密钥管理工具同时注入 `TODO_CLI_USER_ID` 和 `TODO_CLI_TOKEN`。`TODO_CLI_USER_NAME` 可选。 |
 | 本地文件 | 将 `userId`、`token` 和可选的 `userName` 存入 `~/.todo-cli-creds.json`，使用普通文件，权限设为 `0600`。 |
 
-自动模式优先使用环境变量。仅提供一项必需变量、凭证文件损坏或权限过宽时，程序会停止。部分旧版 macOS 客户端保留了兼容读取路径，新安装不要依赖它。无需改动桌面应用，尤其不要运行旧版补丁的写入模式。
+自动模式先检查环境变量，两项均未设置时才读文件。变量不完整或选中的文件无效会报错。显式来源和 macOS 钥匙串见[授权指南](docs/auth-recovery.md)。不要依赖旧客户端自动登录，也不要运行归档补丁的写入模式。
 
 ```bash
-todo doctor --json         # 只读检查鉴权，不显示令牌
+todo doctor --json         # 联网验证，不写日程；可能更新本机绑定
 todo today --strict        # 只看今天，不包含逾期任务
 ```
 
 默认按系统本地时区处理日期。在远程主机上可用 `TODO_CLI_TZ=Asia/Shanghai todo today` 指定时区。遇到 `auth` 错误时，先更新所选来源的凭证，再运行 `doctor`。
 
-## 授权与中断恢复（v1.1.0）
+## 授权与中断恢复
 
 ```bash
 todo auth status --json                    # 读取本机观测，不联网
@@ -78,7 +78,7 @@ todo pending --json                        # 检查被中断的批次
 
 | 想做什么 | 示例 |
 |---|---|
-| 看逾期任务和今天的子任务 | `todo today --subtasks` |
+| 看逾期任务和今天的子任务 | `todo today --pending --subtasks` |
 | 在本周待办中筛选分类 | `todo list --week --cat 工作 --pending --sort due` |
 | 搜索标题、描述和子任务 | `todo search "评审" --limit 0` |
 | 看本月新增任务完成率 | `todo review --month` |
@@ -93,7 +93,7 @@ todo pending --json                        # 检查被中断的批次
 先检查解析后的标题、日期和提醒。下例**第二条命令会实际新增任务**；`--check-duplicate` 会检查同名同日的未完成任务。
 
 ```bash
-todo add "明天下午三点检查报告" --dry-run
+todo add "明天下午三点检查报告" --check-duplicate --dry-run
 todo add "明天下午三点检查报告" --check-duplicate
 ```
 

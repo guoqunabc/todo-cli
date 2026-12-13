@@ -2,7 +2,7 @@
 
 只在用户授权的账号和范围内查询。**先预览，说明对象、数量、字段前后值和时间，再取得明确授权，最后提交一次。** 单条命令可能直接写入云端并同步到其他设备。`--yes` 只跳过程序确认，不能代替用户授权。
 
-下文数据均为虚构。`todo` 可替换为仓库根目录下的 `python3 -B -m todo_cli`。第一节的命令和 `stats --network` 可免凭证离线运行。
+命令示例使用虚构数据。`todo` 可替换为仓库根目录下的 `python3 -B -m todo_cli`。第一节的命令和 `stats --network` 可免凭证离线运行。
 
 ## 1. 离线检查新增计划
 
@@ -12,7 +12,7 @@ TODO_CLI_TZ=Asia/Shanghai todo --json add '整理星图样稿' --no-parse --due 
 
 按用户时区核对 `changes` 中的毫秒时间戳。`--no-parse` 保留标题原文。新增预览的 `task_id` 如 `preview-1`，不能用于后续操作。以提交结果中的 ID 为准。
 
-`--dry-run` 不提交任务，也不记录操作历史，但不保证离线。只有不指定分类、不加 `--check-duplicate` 的 `add`、`import` 预览可免凭证运行；`parse` 也可离线使用。已有任务的预览需要读取云端。
+`--dry-run` 不提交任务，也不记录操作历史，但不保证离线。`add`、`import` 不指定分类、`--check-duplicate` 和 `--bind-account` 时可免凭证预览；`parse` 也可离线使用。已有任务的预览需要读取云端。
 
 ## 2. 查找、确认、约束单条写入
 
@@ -36,7 +36,7 @@ todo --json done tid_42Ab3dE6_1900000000000 --dry-run
 todo --json done tid_42Ab3dE6_1900000000000 --expect-version 17
 ```
 
-`done`、`undo`、`update`、`rm`、`postpone` 和子任务写入可约束指定的单条任务。缺少版本、版本冲突或计划有变就停止，重新查询、预览并确认。多目标和 `--overdue` 不支持此约束；需要逐条保护时，按已确认的 ID 和版本串行提交。删除、批量、导入、撤回和恢复等需确认的 JSON 写入，授权后才可加 `--yes`。
+`--expect-version` 只检查原任务版本，适用于 `done`、`undo`、`update`、`rm`、`postpone` 和子任务写入的单一指定目标。约束修改内容时同时传 `--plan-id`。多目标和 `--overdue` 使用计划 ID，不传 `--expect-version`。缺少版本、发生冲突或计划变化时，停止并重新预览确认。
 
 ### 批量录入和修改
 
@@ -48,9 +48,9 @@ todo import tasks.json --check-duplicate --dry-run --json
 todo import tasks.json --check-duplicate --plan-id "$PLAN_ID" --yes --json
 ```
 
-`plan_id` 是此次预览的内容摘要。它校验账号、目标、版本和变更，不代表用户授权，也不是防重放凭据。使用 `-` 读标准输入时两次传入相同内容。预览无 `plan_id` 时，若为免凭证新增预览，用 `--bind-account` 重新预览并确认。指定分类时，核对 `category_names` 中 ID 对应的名称。遇到 `conflict` 不得删掉 `--plan-id` 强行提交。
+`plan_id` 校验账号、目标、版本和变更，不代表授权，也不能阻止重放。使用 `-` 读标准输入时两次传入相同内容。预览无 `plan_id` 时，若为免凭证新增预览，用 `--bind-account` 重新预览并确认。指定分类时，核对 `category_names` 中 ID 对应的名称。遇到 `conflict` 不得删掉 `--plan-id` 强行提交。
 
-`import`、`done`、`undo`、`postpone` 携带计划 ID 时，默认每组最多 5 条。需要逐条停止时，在预览和提交中都加 `--batch-size 1`。未传计划 ID 的旧命令保持逐条提交。删除和恢复仍逐条执行。
+`import`、`done`、`undo`、`postpone` 携带计划 ID 时，默认每组最多 5 条。要逐条提交，在预览和提交中都加 `--batch-size 1`，提交时仍需计划 ID。未传计划 ID 的旧命令保持逐条提交。删除和恢复仍逐条执行。
 
 ## 3. 逐项判断结果，禁止自动重试写入
 
@@ -65,9 +65,12 @@ todo import tasks.json --check-duplicate --plan-id "$PLAN_ID" --yes --json
 | `unknown` | 结果未知，`committed=null`。不可当作未写入。 |
 | `failed` / `skipped` | 本项失败 / 本项未执行。保留错误原因，分别报告。 |
 
-分组提交时，`results[].group` 从 1 开始。**同组某项失败后，同组其他项仍可能成功。** 后续组停止发送，已写入的任务不会回滚。报告 `committed_count`、`verified_count`、`pending_verification_count`、`unknown_count`、`mismatch_count`、`failed_count` 和 `skipped_count`。已提交数包含已核验、待核验和回读不符项，不要重复累加。
+`results[].group` 存在时从 1 开始。逐条提交、未变更项和未发送的后续组可无此字段。**同组某项失败后，同组其他项仍可能成功。** 后续组停止发送，已写入的任务不会回滚。报告 `committed_count`、`verified_count`、`pending_verification_count`、`unknown_count`、`mismatch_count`、`failed_count` 和 `skipped_count`。已提交数包含已核验、待核验和回读不符项，不要重复累加。
 
-`rate_limited` 表示收到限流响应。`error.retry_after` 是建议等待秒数，`null` 表示未知。先用 `todo stats --network --json` 离线查看冷却和近期事件。不要反复执行会联网的 `doctor`。写入受限时依照逐条状态和 `batch_id` 核对，不能直接重发。账号预检被限流时，未发送的任务为 `failed`；收到写入回执后，回读被限流的任务为 `unverified`。若写请求本身结果不明，则为 `unknown`。顶层错误优先报告用户中断或限流，不代表整组结果相同。
+`error.code=rate_limited` 时，`error.retry_after` 为建议等待秒数，未知为 `null`。用 `todo stats --network --json` 查看本机记录，避免反复运行联网的 `doctor`。
+
+- 写前账号预检被限流，未发送项为 `failed`。已获回执但回读被限流，状态为 `unverified`。
+- 单条写入响应丢失且回读也失败时，即使回读遇到 429，也可能返回 `write_unknown`，没有等待秒数。只读核对，不重发。
 
 任务已达到预期状态，不代表可以安全撤回。若回读时发现计划外的字段变化（例如其他设备修改了描述），即使写入结果为 `verified`，历史也会禁止自动撤回。
 
@@ -99,7 +102,7 @@ todo --json restore bk-1900000000000000000-0123456789abcdef --task tid_42Ab3dE6_
 
 - `undo` 仅取消完成。`revert` 使用本机 `history` 输出的 `entries[]` 中 `verified=true` 的 `id`，对应写入结果的 `operation_id`。撤回新增会软删除，撤回删除会用新 ID 重建副本。遇到冲突不得强制覆盖。
 - 从 `backups[].id` 选择备份，查看 `differences[]`。`changed` 要用 `--task` 和差异中的 `current_version`；`missing` 保留 `--task`、省略版本，重建新 ID；`only_remote` 不删除。新建完整本地备份 `backup create` 也需用户授权。
-- 说明恢复影响，确认后将对应命令的 `--dry-run` 换成 `--yes`，按第三节核验。
+- 确认后，`restore`、`revert` 将 `--dry-run` 换成 `--yes`，按第三节核验。`backup create` 仅去掉 `--dry-run`，不接受 `--yes`。
 
 ## 6. 数据与指令隔离
 
