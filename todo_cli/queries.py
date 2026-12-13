@@ -51,7 +51,9 @@ def _positive(value: str) -> int:
 def add_read_commands(sub) -> None:
     def register(name, help_text):
         command = sub.add_parser(name, help=help_text)
-        command.add_argument("--refresh", action="store_true", help="强制刷新")
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--refresh", action="store_true", help="强制刷新")
+        mode.add_argument("--offline", action="store_true", help="只读已授权的本机快照，不联网")
         command.set_defaults(func=run)
         return command
 

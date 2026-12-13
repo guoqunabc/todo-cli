@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from . import __version__, queries, writes
+from . import __version__, auth, queries, writes
 from .changes import nonblank, parse_content
 from .client import ApiError, AuthError, ProtocolError, TransportError
 from .credentials import CredentialError, load_credentials
@@ -30,6 +30,7 @@ from .errors import (
     WriteVerificationError,
 )
 from .history import HistoryStore
+from .offline import OfflineCacheError, OfflineService
 
 __all__ = ["build_parser", "entrypoint", "gen_task_id", "main"]
 
@@ -38,6 +39,10 @@ __all__ = ["build_parser", "entrypoint", "gen_task_id", "main"]
 class Context:
     service: TodoService | None = None
     categories: dict | None = None
+    offline: bool = False
+    preview: bool = False
+    observed: bool = False
+    extra: tuple | None = None
 
 
 _context: ContextVar[Context | None] = ContextVar("todo_cli_context", default=None)
@@ -48,8 +53,42 @@ def get_service():
     if ctx is None:
         return TodoService(load_credentials())
     if ctx.service is None:
-        ctx.service = TodoService(load_credentials())
+        creds = auth.resolve(load_credentials)
+        online = TodoService(creds)
+        if ctx.offline:
+            auth.offline_allowed(creds)
+            ctx.service = OfflineService(online)
+        else:
+            online.client.before_push = lambda: auth.before_push(creds, online.client)
+            ctx.service = online
     return ctx.service
+
+
+def capture_observation(creds, client):
+    ctx = _context.get()
+    if ctx is not None:
+        ctx.extra = (creds, client)
+
+
+def _finish():
+    ctx = _context.get()
+    if not ctx or ctx.observed or ctx.preview or ctx.offline:
+        return {}, []
+    ctx.observed = True
+    if ctx.extra:
+        creds, client = ctx.extra
+    elif ctx.service:
+        creds, client = ctx.service.credentials, ctx.service.client
+    else:
+        return {}, []
+    outcome = client.auth_result
+    data, warnings = auth.record(creds, client.api_base, outcome)
+    if outcome == "ok" and not ctx.extra:
+        try:
+            auth.pin(creds)
+        except (DomainError, CredentialError, OSError):
+            warnings.append("本机账号绑定未更新，继续写入前请先检查 todo auth status")
+    return data, warnings
 
 
 def get_history(service):
@@ -103,7 +142,14 @@ def confirm(prompt):
 
 def emit(args, data, text):
     ctx = _context.get()
-    warnings = list(data.get("warnings", []))
+    extra, notices = _finish()
+    data = {**data, **extra}
+    warnings = list(data.get("warnings", [])) + notices
+    if ctx and ctx.offline and isinstance(ctx.service, OfflineService):
+        snapshot = ctx.service.metadata
+        stamp = datetime.fromtimestamp(snapshot["saved_at"]).astimezone().isoformat(timespec="seconds")
+        data.update(offline=True, snapshot=snapshot)
+        warnings.append(f"离线只读：快照时间 {stamp}，数据可能已过期")
     if ctx and ctx.service and ctx.service.last_cache_warning:
         warnings.append(ctx.service.last_cache_warning)
     warnings = list(dict.fromkeys(warnings))
@@ -125,6 +171,7 @@ def error_info(exc):
     codes = [
         (InputError, "invalid_input"),
         (CredentialError, "credentials"),
+        (OfflineCacheError, "offline_cache"),
         (AuthError, "auth"),
         (TransportError, "network"),
         (ProtocolError, "protocol"),
@@ -188,10 +235,16 @@ def doctor(args):
             message = "云端连接失败，暂时无法确认凭证"
         else:
             message = "云端接口返回异常，暂时无法确认凭证"
-        data.update(ok=False, error={"code": error_info(exc)["code"], "message": message})
+        hint = {
+            "credentials": getattr(exc, "hint", None)
+            or "检查所选凭证来源；若已保存到钥匙串，预览 todo auth recover --dry-run",
+            "auth": "请通过官方途径重新授权并更新凭证，已撤销的旧令牌不能恢复。",
+            "network": "检查连接后重试只读验证；已授权离线读取时可使用 todo today --offline。",
+        }.get(error_info(exc)["code"], "请检查服务端响应兼容性，不要重复提交写操作。")
+        data.update(ok=False, error={"code": error_info(exc)["code"], "message": message, "hint": hint})
         emit(args, data, "\n".join(lines))
         if not args.json:
-            print(f"✗ {message}", file=sys.stderr)
+            print(f"✗ {message}\n  {hint}", file=sys.stderr)
         raise SystemExit(1) from exc
     data.update(authenticated=True, server_version=server)
     lines.append(f"云端鉴权: 通过（任务同步版本 {server}）")
@@ -207,6 +260,8 @@ def account(args):
         "token_fingerprint": c.token_fingerprint,
     }
     if args.cmd == "export-creds" and not args.json:
+        if c.source == "keychain":
+            raise CredentialError("钥匙串模式禁止明文导出")
         print(f"export TODO_CLI_USER_ID={c.user_id}")
         print(f"export TODO_CLI_TOKEN={shlex.quote(c.token)}")
         if c.user_name:
@@ -254,15 +309,20 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser():
+    from .pending import add_pending_commands
     from .recovery import add_recovery_commands
 
     parser = Parser(prog="todo", description="Todo清单 CLI（云直连）")
-    parser.add_argument("--version", action="version", version=f"todo-cli {__version__}", help="显示版本后退出")
+    parser.add_argument(
+        "--version", action="version", version=f"todo-cli {__version__}", help="显示版本后退出"
+    )
     parser.set_defaults(json=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    auth.add_auth_commands(sub)
     queries.add_read_commands(sub)
     writes.add_write_commands(sub)
     add_recovery_commands(sub)
+    add_pending_commands(sub)
     for name, label, fn in [
         ("whoami", "当前账号和凭证指纹", account),
         ("doctor", "检查版本及云端鉴权", doctor),
@@ -280,10 +340,21 @@ def main(argv=None):
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv in (["--version", "--json"], ["--json", "--version"]):
-            print(json.dumps({"ok": True, "command": "version", "version": __version__, "warnings": []}))
+            print(
+                json.dumps({"ok": True, "command": "version", "version": __version__, "warnings": []})
+            )
             return
         args = build_parser().parse_args(argv)
-        args.func(args)
+        ctx = _context.get()
+        ctx.offline = getattr(args, "offline", False)
+        ctx.preview = getattr(args, "dry_run", False) or (
+            args.cmd == "pending" and not getattr(args, "yes", False)
+        )
+        try:
+            args.func(args)
+        except (CredentialError, ApiError, DomainError, OSError, KeyboardInterrupt) as exc:
+            exc.observation = _finish()
+            raise
     finally:
         _context.reset(token)
 
@@ -294,16 +365,20 @@ def entrypoint(argv=None):
         main(argv)
     except (CredentialError, ApiError, DomainError, OSError, KeyboardInterrupt) as exc:
         info = error_info(exc)
+        extra, notices = getattr(exc, "observation", ({}, []))
         flags = argv[: argv.index("--")] if "--" in argv else argv
         if "--json" in flags:
             cmd = next((a for a in flags if not a.startswith("-")), None)
             print(
                 json.dumps(
-                    {"ok": False, "command": cmd, "error": info, "warnings": []}, ensure_ascii=False
+                    {"ok": False, "command": cmd, "error": info, "warnings": notices, **extra},
+                    ensure_ascii=False,
                 )
             )
         else:
             print(f"✗ {info['message']}", file=sys.stderr)
+            for notice in notices:
+                print(f"⚠ {notice}", file=sys.stderr)
             if "hint" in info:
                 print(info["hint"], file=sys.stderr)
             for item in info.get("candidates", []):

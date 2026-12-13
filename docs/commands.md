@@ -9,6 +9,23 @@ todo --version
 todo parse "下周一上午九点开会" --json
 ```
 
+## 授权与恢复
+
+```bash
+todo auth status --json
+todo auth verify --json
+todo auth events --limit 5
+todo auth configure --source env --dry-run
+todo auth recover --dry-run
+todo auth offline --enable --dry-run
+todo week --offline --json
+todo pending --json
+todo pending inspect "$BATCH_ID" --json
+todo pending resume "$BATCH_ID" --dry-run --json
+```
+
+[授权与批次恢复指南](auth-recovery.md)涵盖所有配置选项、通知、授权失败判断和恢复步骤。`--offline` 须先开启并保存快照，只支持读取。
+
 ## 查询与修改
 
 ### 查询

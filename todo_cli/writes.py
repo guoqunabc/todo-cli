@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
 from .changes import Change, create, nonblank, parse_content, positive, remove, update
-from .client import ApiError
+from .client import ApiError, AuthError
+from .credentials import CredentialError
 from .domain import (
     day_range,
     find_task,
@@ -26,9 +28,10 @@ from .errors import (
     ConflictError,
     DomainError,
     InputError,
-    WriteOutcomeUnknownError,
+    MutationRejectedError,
     WriteVerificationError,
 )
+from .state_store import PrivateStore
 
 
 def write_flags(parser):
@@ -103,6 +106,7 @@ def add_write_commands(sub):
         if action == "move":
             q.add_argument("to", type=positive)
         if action == "list":
+            q.add_argument("--offline", action="store_true", help="只读已授权的本地快照")
             q.set_defaults(func=run)
         else:
             version_guard(q)
@@ -353,7 +357,7 @@ def verify_current(change, tasks):
             raise ConflictError(f"任务已变化，停止提交：{change.id}")
 
 
-def commit_one(service, store, change):
+def commit_one(service, store, change, before_send):
     operation = (
         store.record(change.before, change.task, change.action, verified=False) if store else None
     )
@@ -364,6 +368,7 @@ def commit_one(service, store, change):
         observed = next((t for t in tasks if t.get("taskId") == change.id), None)
         return change.verify(tasks)
 
+    before_send(operation)
     outcome = service.mutate(change.task, verify)
     warnings = [outcome.warning] if outcome.warning else []
     if store:
@@ -392,8 +397,8 @@ def commit_one(service, store, change):
     )
 
 
-def execute(args, service, plans: list[Change], *, require_confirm=False):
-    from .cli import confirm, emit, error_info, get_history
+def execute(args, service, plans: list[Change], *, require_confirm=False, batch=None):
+    from .cli import confirm, emit, get_history
 
     if len({p.id for p in plans}) != len(plans):
         raise InputError("计划中存在重复任务 ID")
@@ -435,6 +440,30 @@ def execute(args, service, plans: list[Change], *, require_confirm=False):
             print("已取消。")
             return
     store = get_history(service)
+    if prompted and len(plans) > 1 and any(p.before is not None for p in plans):
+        # Do not persist a plan that already became stale during the user prompt.
+        latest = service.snapshot_full()
+        try:
+            for p in plans:
+                verify_current(p, latest)
+        except ConflictError as exc:
+            print(str(exc))
+            raise SystemExit(1) from exc
+    with ExitStack() as stack:
+        if store and not batch:
+            stack.enter_context(PrivateStore(store.root).lock("submission"))
+        return _submit(args, service, plans, results, store, batch, stack)
+
+
+def _submit(args, service, plans, results, store, batch, stack):
+    from .cli import emit, error_info
+    from .pending import start
+
+    tracked = store is not None and (
+        len(plans) > 1 or args.cmd == "import" or getattr(args, "overdue", False)
+    )
+    if batch is None and tracked:
+        batch = start(stack, service, store, plans, args.cmd)
     failed = None
     warnings = []
     text = []
@@ -445,10 +474,24 @@ def execute(args, service, plans: list[Change], *, require_confirm=False):
             continue
         if failed:
             row["status"] = "skipped"
+            if batch:
+                try:
+                    batch.mark(index, "skipped")
+                except (DomainError, OSError):
+                    warnings.append("未能标记跳过项，未提交这些任务")
             text.append(f"{change.id} 未执行")
             continue
+        sent = False
         try:
-            if change.source_id or change.before is not None:
+            if batch and batch.checks:
+                batch.recheck(service, index)
+                # Preserve every approved absolute date and ID, but refresh the edit timestamp.
+                if change.before is not None:
+                    from dataclasses import replace
+                    from time import time_ns
+
+                    change = replace(change, task=dict(change.task, updateTime=time_ns() // 1_000_000))
+            elif change.source_id or change.before is not None:
                 # Recheck each target, including the first non-interactive item.
                 destructive = args.cmd in ("restore", "revert", "rm") or (
                     args.cmd == "sub" and args.action == "rm"
@@ -459,20 +502,44 @@ def execute(args, service, plans: list[Change], *, require_confirm=False):
                 is_active(t) and identity(t) == identity(change.task) for t in service.snapshot_fetch()
             ):
                 raise ConflictError("提交前出现同名同日任务，停止新增")
-            results[index] = row = commit_one(service, store, change)
-        except (ApiError, DomainError, OSError, KeyboardInterrupt) as exc:
+
+            def before_send(operation, current=batch, position=index, entry=row):
+                nonlocal sent
+                if current:
+                    current.mark(position, "in_flight", operation)
+                entry["operation_id"] = operation
+                sent = True
+
+            results[index] = row = commit_one(service, store, change, before_send)
+        except (ApiError, CredentialError, DomainError, OSError, KeyboardInterrupt) as exc:
             failed = error_info(exc)
-            unknown = isinstance(exc, (WriteOutcomeUnknownError, KeyboardInterrupt))
+            unknown = sent and not isinstance(
+                exc, (AuthError, MutationRejectedError, WriteVerificationError)
+            )
             mismatch = isinstance(exc, WriteVerificationError)
             row.update(
                 status="unknown" if unknown else "mismatch" if mismatch else "failed",
                 committed=None if unknown else mismatch,
                 error=failed,
             )
+            if batch:
+                try:
+                    batch.mark(index, row["status"])
+                except (DomainError, OSError):
+                    warnings.append("无法记录该条结果；核对前禁止重发")
             text.append(f"{change.id} {failed['message']}")
             if failed.get("hint"):
                 text.append(failed["hint"])
             continue
+        if batch:
+            try:
+                batch.mark(index, row["status"], row["operation_id"])
+            except (OSError, DomainError):
+                failed = {
+                    "code": "journal_error",
+                    "message": "云端已提交，但无法更新批次日志。请先核对",
+                }
+                row["warnings"].append(failed["message"])
         warnings.extend(row["warnings"])
         text.append(f"✔ 云端已{change.action}  {change.id}  {row['title']}")
         for key, fmt, name in [("todoTime", fmt_date, "日期"), ("reminderTime", fmt_time, "提醒")]:
@@ -501,8 +568,19 @@ def execute(args, service, plans: list[Change], *, require_confirm=False):
         "committed_count": sum(r["committed"] is True for r in results),
         "verified_count": sum(r["verified"] for r in results),
     }
+    if batch:
+        data["batch_id"] = batch.batch_id
+        text.insert(0, f"批次：{batch.batch_id}")
+        if batch.checks:
+            data["reconciliation"] = batch.checks
+            if any(r.get("history_status") == "manual_check" for r in batch.checks):
+                warnings.append("部分历史记录版本不确定，禁止自动撤回")
+            data["blocked"] = sum(r["status"] in ("conflict", "blocked") for r in batch.checks)
+            if data["blocked"]:
+                warnings.append(f"另有 {data['blocked']} 条冲突或结果未知，未提交，请人工核对")
     if len(results) == 1:
         data.update(results[0])
+        data["warnings"] = warnings
     if failed:
         data["error"] = failed
     emit(args, data, "\n".join(text))

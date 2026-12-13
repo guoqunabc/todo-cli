@@ -19,3 +19,10 @@ categories.json
 op-*.json
 bk-*.json
 *.jsonl
+
+# Local authorization metadata and recovery journals
+active_profile.json
+auth_*.json
+batch_*.json
+*.keychain
+*.keychain-db

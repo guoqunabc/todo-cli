@@ -8,6 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from functools import wraps
 from http.client import HTTPException
 from urllib.error import HTTPError
 
@@ -42,6 +43,14 @@ class AmbiguousWriteError(ApiError):
 
 
 RetryNotifier = Callable[[float, int, int], None]
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    # Duplicate fields must not turn an ambiguous receipt into a definitive rejection.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ProtocolError("服务端 JSON 含重复字段")
+    return result
 
 
 def valid_version(value: object) -> bool:
@@ -89,6 +98,35 @@ def _default_retry_notifier(delay: float, attempt: int, maximum: int) -> None:
     sys.stderr.write(f"  ⟳ 网络错误，{delay}s 后重试（{attempt}/{maximum}）...\n")
 
 
+def check_owners(tasks, user_id):
+    for task in tasks:
+        owner = task.get("userId", user_id)
+        if type(owner) not in (int, str) or str(owner) != str(user_id):
+            raise ProtocolError("任务所属账号不匹配，拒绝处理")
+
+
+def _observed(method):
+    """Expose the final outcome of validated endpoints, including errors caught by a caller."""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            result = method(self, *args, **kwargs)
+        except AuthError:
+            self.auth_result = "auth"
+            raise
+        except (TransportError, AmbiguousWriteError):
+            self.auth_result = "network"
+            raise
+        except ApiError:
+            self.auth_result = "protocol"
+            raise
+        self.auth_result = "ok"
+        return result
+
+    return wrapper
+
+
 class TodoClient:
     def __init__(
         self,
@@ -103,6 +141,8 @@ class TodoClient:
         self.timeout = timeout
         self.retry_notifier = retry_notifier
         self.sleeper = sleeper
+        self.auth_result = None
+        self.before_push = None
 
     def request(
         self,
@@ -134,7 +174,7 @@ class TodoClient:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     raw = response.read()
                 try:
-                    payload = json.loads(raw.decode("utf-8"))
+                    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
                 except UnicodeDecodeError as exc:
                     raise ProtocolError("服务端响应不是有效的 UTF-8") from exc
                 except (ValueError, RecursionError) as exc:
@@ -191,12 +231,15 @@ class TodoClient:
             raise ProtocolError(f"API 响应缺少 data: {path}")
         return payload["data"]
 
+    @_observed
     def get_current_version(self) -> int:
         data = self.request("/todoList/getCurrentVersion", retryable=True)
         if not isinstance(data, dict) or not valid_version(data.get("maxVersion")):
             raise ProtocolError("getCurrentVersion 响应缺少非负整数 maxVersion")
+        check_owners([data], self.credentials.user_id)
         return data["maxVersion"]
 
+    @_observed
     def get_tasks(self) -> list[dict]:
         data = self.request(
             "/todoList/syncGetData",
@@ -205,17 +248,27 @@ class TodoClient:
         )
         if not isinstance(data, dict) or not valid_tasks(data.get("list")):
             raise ProtocolError("syncGetData 任务列表无效，taskId 必须是唯一非空字符串")
+        check_owners(data["list"], self.credentials.user_id)
         return data["list"]
 
+    @_observed
     def get_categories(self) -> list[dict]:
         data = self.request("/todoList/getCategoryList", retryable=True)
         if not isinstance(data, dict) or not valid_categories(data.get("list")):
             raise ProtocolError("getCategoryList 响应的分类列表无效")
         return data["list"]
 
+    @_observed
     def push_tasks(self, tasks: list[dict]) -> list[dict]:
         if not tasks or not valid_tasks(tasks):
             raise ProtocolError("待写入任务无效，taskId 必须是唯一非空字符串")
+        check_owners(tasks, self.credentials.user_id)
+        if self.before_push:
+            try:
+                self.before_push()
+            except ProtocolError as exc:
+                # No request has been sent: an invalid identity check is not an ambiguous push.
+                raise ApiError("提交前账号核验未通过，未发起写请求") from exc
         payload = []
         for task in tasks:
             payload.append(

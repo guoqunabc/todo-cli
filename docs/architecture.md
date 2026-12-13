@@ -83,6 +83,12 @@ tasksJson=<JSON.stringify([task,...])>
 - 服务端对 `delete: 1` (int) 当 false；只认 `deleting: true` (bool)
 - `--difficulty` 对应 `snowAssess`，即应用中的「重要程度」。
 
+## 授权和中断恢复
+
+`auth.py` 管理显式来源、账号绑定和离线许可。`auth_events.py` 按账号与 API 记录最后一次联网结果。`keychain.py` 仅管理本工具创建的 macOS 项。`offline.py` 只读取匹配的私有快照，不持有网络客户端。
+
+`state_store.py` 提供本机私有文件、校验和与进程锁。`batch_journal.py` 保存变更计划，发送前写入 `in_flight`。`pending.py` 重新拉取快照核对，仅在计划摘要匹配时提交 `ready` 项。校验和用于发现损坏，不防御同一系统用户恶意篡改。详见[授权与恢复](auth-recovery.md)。
+
 ## 单次操作的执行顺序
 
 1. `cli.py` 为每次调用创建独立上下文。`queries.py` 负责筛选，`selection.py` 拒绝不明确的目标，`dates.py` 与 `task_ops.py` 处理时间和子任务。

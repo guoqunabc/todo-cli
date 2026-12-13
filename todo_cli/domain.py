@@ -16,6 +16,7 @@ from .client import (
     ApiError,
     ProtocolError,
     TodoClient,
+    check_owners,
     valid_acks,
     valid_categories,
     valid_tasks,
@@ -104,6 +105,7 @@ class TodoService:
         else:
             cached = self.cache.load(server_version)
         if valid_tasks(cached):
+            check_owners(cached, self.credentials.user_id)
             return cached
         return self.snapshot_full(expected_version=server_version, persist=persist)
 
@@ -127,6 +129,7 @@ class TodoService:
             tasks = self.client.get_tasks()
             if not valid_tasks(tasks):
                 raise ProtocolError("任务列表无效，taskId 必须是唯一非空字符串")
+            check_owners(tasks, self.credentials.user_id)
             version_after = self.client.get_current_version()
             if not valid_version(version_after):
                 raise ProtocolError("服务端任务版本无效")
@@ -173,6 +176,7 @@ class TodoService:
     ) -> MutationOutcome:
         if not valid_tasks([task]):
             raise ProtocolError("待写入任务缺少 taskId")
+        check_owners([task], self.credentials.user_id)
         task_id = task["taskId"]
         previous = task.get("version")
         floor = previous if valid_version(previous) else 0
@@ -183,7 +187,9 @@ class TodoService:
             if acknowledgement["version"] < floor:
                 raise ProtocolError("服务端确认版本低于原任务版本")
         except (AmbiguousWriteError, ProtocolError) as exc:
-            return self._reconcile_uncertain_write(task_id, verify, exc, min_version=floor)
+            return self._reconcile_uncertain_write(
+                task_id, verify, exc, min_version=floor, deleting=is_deleted(task)
+            )
         version_value = acknowledgement["version"]
 
         try:
@@ -224,6 +230,7 @@ class TodoService:
         cause: Exception,
         *,
         min_version: int = 0,
+        deleting: bool = False,
     ) -> MutationOutcome:
         try:
             tasks = self.snapshot_full(min_version=min_version)
@@ -233,9 +240,19 @@ class TodoService:
                 "写请求没有取得可信响应，远端状态也暂时无法核验",
                 "为避免重复任务，CLI 没有自动重放；网络恢复后先搜索该任务",
             ) from verify_exc
+        remote = next((item for item in tasks if item.get("taskId") == task_id), None)
+        version = remote.get("version") if remote else None
+        # Absence is sufficient only after a trusted deletion receipt. An absent
+        # object or stale tombstone after a lost response must never unblock a batch.
+        if deleting and not (
+            remote and remote.get("delete") is True and valid_version(version) and version > min_version
+        ):
+            self.cache.invalidate()
+            raise WriteOutcomeUnknownError(
+                "未取得可信删除回执，也未找到更新的删除标记",
+                "请人工核对。任务消失不足以证明本次删除成功，不要重发。",
+            ) from cause
         if verify(tasks):
-            remote = next((item for item in tasks if item.get("taskId") == task_id), None)
-            version = remote.get("version") if isinstance(remote, dict) else None
             return MutationOutcome(
                 task_id=task_id,
                 version=version if valid_version(version) else None,

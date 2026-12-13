@@ -2,7 +2,7 @@
 
 用中文录入任务，按日期或分类查看日程，批量调整计划。终端默认显示可读文本；脚本和 AI Agent 可以用同一套命令预览变更、提交任务、核验结果。
 
-[命令参考](docs/commands.md) · [Agent 调用指南](docs/agent-guide.md) · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/guoqunabc/todo-cli/releases)
+[命令参考](docs/commands.md) · [Agent 调用指南](docs/agent-guide.md) · [授权与恢复](docs/auth-recovery.md) · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/guoqunabc/todo-cli/releases)
 
 ```bash
 todo parse "下周一上午九点开会"           # 本地解析，不需要账号
@@ -50,7 +50,7 @@ todo --help
 | 环境变量 | 由密钥管理工具同时注入 `TODO_CLI_USER_ID` 和 `TODO_CLI_TOKEN`。`TODO_CLI_USER_NAME` 可选。 |
 | 本地文件 | 将 `userId`、`token` 和可选的 `userName` 存入 `~/.todo-cli-creds.json`，使用普通文件，权限设为 `0600`。 |
 
-环境变量优先。仅提供一项必需变量、凭证文件损坏或权限过宽时，程序会停止。部分旧版 macOS 客户端保留了兼容读取路径，新安装不要依赖它。无需改动桌面应用，尤其不要运行旧版补丁的写入模式。
+自动模式优先使用环境变量。仅提供一项必需变量、凭证文件损坏或权限过宽时，程序会停止。部分旧版 macOS 客户端保留了兼容读取路径，新安装不要依赖它。无需改动桌面应用，尤其不要运行旧版补丁的写入模式。
 
 ```bash
 todo doctor --json         # 只读检查鉴权，不显示令牌
@@ -58,6 +58,21 @@ todo today --strict        # 只看今天，不包含逾期任务
 ```
 
 默认按系统本地时区处理日期。在远程主机上可用 `TODO_CLI_TZ=Asia/Shanghai todo today` 指定时区。遇到 `auth` 错误时，先更新所选来源的凭证，再运行 `doctor`。
+
+## 授权与中断恢复（v1.1.0）
+
+```bash
+todo auth status --json                    # 读取本机观测，不联网
+todo auth verify --json                    # 只读验证当前授权
+todo auth events --json                    # 读取本机失效和恢复通知
+todo auth offline --enable --dry-run       # 预览离线授权
+todo auth configure --keychain --dry-run   # macOS：预览切换到本工具钥匙串项
+todo pending --json                        # 检查被中断的批次
+```
+
+首次正常联网成功后会绑定账号。切换账号需显式确认。默认不会启用离线访问、迁移旧凭证或弹出系统通知。批次中断后先核对，再用计划 ID 继续明确未提交的项目。**恢复授权不会自动重发操作，也无法延长令牌有效期。**
+
+[账号绑定、钥匙串与批次恢复](docs/auth-recovery.md) · [v1.1.0 验收记录](docs/acceptance-v1.1.0.md)
 
 ## 日常使用
 
@@ -96,8 +111,8 @@ todo add "明天下午三点检查报告" --check-duplicate
 
 - `todo backup` 将当前账号的完整任务快照保存在本机。先用 `todo backup --dry-run` 看数量。恢复前用 `diff` 比较差异，`revert` 则用于撤回单条已核验操作。`undo` 仅取消完成。
 - 恢复只覆盖支持的任务字段。已删除任务需要用新 ID 重建；备份不包含附件文件、分类定义或完整重复规则。详见[恢复说明](docs/commands.md#历史与恢复)。
-- `~/.cache/todo-cli/` 保存缓存，`~/.local/share/todo-cli/` 保存操作历史和备份。文件含明文日程，历史和备份不会自动过期。不要将这些目录、凭证、完整请求 URL 或生产 JSON 放入仓库或问题报告。
-- `export-creds` 文本模式会输出明文凭证。日常诊断用 `doctor`，不要让 Agent 收集令牌。
+- `~/.cache/todo-cli/` 保存缓存，`~/.local/share/todo-cli/` 保存操作历史、批次日志和备份。文件含明文日程，历史、批次和备份不会自动过期。不要将这些目录、凭证、完整请求 URL 或生产 JSON 放入仓库或问题报告。
+- `export-creds` 文本模式会输出明文凭证，钥匙串模式禁止此操作。日常诊断用 `doctor`，不要让 Agent 收集令牌。
 
 ## 开发与验证
 

@@ -47,6 +47,8 @@ def _validate(
 ) -> Credentials:
     if not isinstance(token, str) or not token.strip():
         raise CredentialError(f"{source} 中缺少合法 token")
+    if type(user_id) not in (str, int) or (isinstance(user_id, str) and not user_id.isdecimal()):
+        raise CredentialError(f"{source} 中的 userId 不是合法数字")
     try:
         uid = int(user_id)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -63,7 +65,7 @@ def _load_from_env() -> Credentials | None:
     user_name = os.environ.get("TODO_CLI_USER_NAME", "")
     if token and user_id:
         return _validate(token, user_id, user_name, "env")
-    if token or user_id:
+    if token is not None or user_id is not None:
         raise CredentialError(
             "TODO_CLI_TOKEN / TODO_CLI_USER_ID 只设了一个",
             "两个都要设；或两个都不设，让 CLI 读取本机凭证文件",
@@ -149,8 +151,8 @@ def _load_from_leveldb(path: Path | None = None) -> Credentials:
     path = path or LOCAL_STORAGE_DIR
     if not path.exists():
         raise CredentialError(
-            f"找不到 Todo清单 数据目录: {path}",
-            "先打开 Todo清单 应用并登录；或设置 TODO_CLI_TOKEN + TODO_CLI_USER_ID",
+            "未找到可用的本地凭证",
+            "请配置已有的有效凭证；若此账号已保存到钥匙串，可预览 todo auth recover --user-id <ID> --dry-run",
         )
 
     token_marker = '"token":"'.encode("utf-16-le")
@@ -198,7 +200,7 @@ def _load_from_leveldb(path: Path | None = None) -> Credentials:
     return _validate(best.get("token"), best.get("userId"), best.get("userName", ""), "LevelDB")
 
 
-def load_credentials() -> Credentials:
+def load_credentials(*, allow_legacy: bool = True) -> Credentials:
     """返回一次命令全程复用的凭证及真实来源。"""
     env_credentials = _load_from_env()
     if env_credentials:
@@ -206,4 +208,9 @@ def load_credentials() -> Credentials:
     file_credentials = _load_from_creds_file()
     if file_credentials:
         return file_credentials
+    if not allow_legacy:
+        raise CredentialError(
+            "未找到有效的本地凭证。为保护绑定账号，未尝试旧版来源",
+            "如已保存到本工具的钥匙串，请预览 todo auth recover --dry-run；否则请配置有效凭证",
+        )
     return _load_from_leveldb()

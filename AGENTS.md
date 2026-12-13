@@ -10,6 +10,12 @@
 - 以 `results[]` 为准。`unverified`、`mismatch` 或 `unknown` 需要回读。遇到超时、中断、部分成功或无法解析的响应，不要重放写入。
 - 禁止打印令牌、完整请求 URL、生产环境 JSON 或私人日程。不要执行凭证导出、修改桌面应用、直接写本地数据库或将实际日程当作测试数据。
 
+## 授权和中断恢复
+
+- 先读[授权与恢复指南](docs/auth-recovery.md)。`auth status` 只反映本机观测，`auth verify` 才检查云端。不要自行换号、写入钥匙串、启用离线访问或修改通知设置。
+- 离线查询必须说明快照时间，不能把旧快照当作云端当前状态。`auth` 和 `network` 要分开处理。重新授权不代表获准重发原命令。
+- 批次中断后，先用 `pending inspect` 核对目标，再用 `pending resume --dry-run` 生成计划。仅在用户批准后传入该次 `plan_id` 和 `--yes`，只继续 `ready` 项。逐项报告 `blocked`、`conflict` 和本次执行结果。
+
 ## 开发与检查
 
 | 变更位置 | 负责内容 |
@@ -19,6 +25,9 @@
 | `changes.py`、`writes.py` | 无副作用的变更计划、确认与逐条执行 |
 | `client.py`、`domain.py`、`cache.py` | HTTP 协议、稳定快照、分类缓存与写后核验 |
 | `history.py`、`recovery.py` | 本地操作、备份、差异与冲突保护 |
+| `auth.py`、`auth_events.py`、`keychain.py` | 账号绑定、授权诊断、通知与钥匙串 |
+| `state_store.py`、`offline.py` | 私有状态文件、进程锁与离线只读 |
+| `batch_journal.py`、`pending.py` | 中断记录、远端核对与恢复计划 |
 
 模块路径均相对于 `todo_cli/`。保留 `todo.py` 与 `python3 -m todo_cli` 两种入口。运行时优先使用标准库。修改写入逻辑前，请读[架构说明](docs/architecture.md)。
 
@@ -32,4 +41,4 @@ python3 -m todo_cli add '整理样稿' --no-parse --dry-run --json
 - 测试使用临时目录、虚构任务和模拟 HTTP。禁止未经单独授权的云端写入、发布或推送。测试不得依赖开发者机器的日期、时区或凭证。
 - 变更应同时覆盖正常路径和失败路径。检查标准输出仍为单个 JSON 对象，退出码、`warnings`、`committed`、`verified` 与逐项状态一致。
 - 预览和实际写入必须共用计划校验。检查预览没有产生写请求、历史、备份或缓存写入。保留写后版本下限、结果未知时只读核对、账号隔离及恢复前冲突检查。
-- 命令或输出变化时同步更新 [README](README.md)、[命令参考](docs/commands.md)、[Agent 调用指南](docs/agent-guide.md) 和 [CHANGELOG](CHANGELOG.md)。发布前核对包版本、Git 标签与公告一致，并检查暂存区不含私有文件。
+- 命令或输出变化时同步更新 [README](README.md)、[命令参考](docs/commands.md)、[Agent 调用指南](docs/agent-guide.md)、[授权与恢复指南](docs/auth-recovery.md) 和 [CHANGELOG](CHANGELOG.md)。发布前核对包版本、Git 标签与公告一致，并检查暂存区不含私有文件。
