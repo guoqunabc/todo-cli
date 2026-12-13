@@ -10,11 +10,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+from . import network
 from .cache import SnapshotCache
 from .client import (
     AmbiguousWriteError,
     ApiError,
     ProtocolError,
+    RateLimitError,
     TodoClient,
     check_owners,
     valid_acks,
@@ -104,7 +106,9 @@ class TodoService:
             cached = self.cache.load(server_version, tighten=False)
         else:
             cached = self.cache.load(server_version)
-        if valid_tasks(cached):
+        hit = valid_tasks(cached)
+        network.cache_result("tasks", hit)
+        if hit:
             check_owners(cached, self.credentials.user_id)
             return cached
         return self.snapshot_full(expected_version=server_version, persist=persist)
@@ -156,7 +160,10 @@ class TodoService:
                     categories = load()
             except (OSError, ValueError, RecursionError):
                 pass  # 损坏或不可读的缓存按未命中处理。
-        if not valid_categories(categories):
+        hit = valid_categories(categories)
+        if not refresh:
+            network.cache_result("categories", hit)
+        if not hit:
             categories = self.client.get_categories()
             if not valid_categories(categories):
                 raise ProtocolError("服务端分类列表无效")
@@ -173,6 +180,8 @@ class TodoService:
         self,
         task: dict,
         verify: Callable[[list[dict]], bool],
+        *,
+        on_ack: Callable[[int], None] | None = None,
     ) -> MutationOutcome:
         if not valid_tasks([task]):
             raise ProtocolError("待写入任务缺少 taskId")
@@ -191,6 +200,8 @@ class TodoService:
                 task_id, verify, exc, min_version=floor, deleting=is_deleted(task)
             )
         version_value = acknowledgement["version"]
+        if on_ack is not None:
+            on_ack(version_value)
 
         try:
             tasks = self.snapshot_full(min_version=version_value)
@@ -203,6 +214,9 @@ class TodoService:
                 raise SnapshotConsistencyError("远端任务版本无效或低于写入确认版本")
         except (ApiError, DomainError) as exc:
             self.cache.invalidate()
+            if on_ack is not None and isinstance(exc, RateLimitError):
+                # The caller already has the receipt. Preserve the structured cooldown as well.
+                raise
             return MutationOutcome(
                 task_id=task_id,
                 version=version_value,
@@ -245,7 +259,10 @@ class TodoService:
         # Absence is sufficient only after a trusted deletion receipt. An absent
         # object or stale tombstone after a lost response must never unblock a batch.
         if deleting and not (
-            remote and remote.get("delete") is True and valid_version(version) and version > min_version
+            remote
+            and remote.get("delete") is True
+            and valid_version(version)
+            and version > min_version
         ):
             self.cache.invalidate()
             raise WriteOutcomeUnknownError(

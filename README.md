@@ -99,6 +99,28 @@ todo add "明天下午三点检查报告" --check-duplicate
 
 修改已有任务时，可以把预览返回的 `before_version` 传给 `--expect-version`。如果期间有人改过任务，命令会拒绝用过期版本提交。删除、导入、批量变更、撤回和恢复需要确认。
 
+### 批量录入与网络诊断（v1.2.0）
+
+一次导入就能同时记录已完成和待办事项。[真实云端验收](docs/acceptance-v1.2.0.md)已验证单组 5 条混合导入。`complete` 使用 JSON 布尔值。先将以下示例保存为 `tasks.json`：
+
+```json
+[{"content":"检查投影","complete":true},{"content":"整理会议记录","complete":false}]
+```
+
+```bash
+todo import tasks.json --check-duplicate --dry-run --json
+```
+
+核对任务、日期、分类和勾选状态。确认后，将预览返回的 `plan_id` 赋给 `PLAN_ID`。以下命令会写入云端：
+
+```bash
+todo import tasks.json --check-duplicate --plan-id "${PLAN_ID:?请先设置预览返回的计划 ID}" --yes --json
+```
+
+带计划 ID 的导入默认每组最多 5 条。同一组可能部分成功，失败时会停止发送下一组。**不要重跑整个文件**。先用 `todo pending` 找到原批次，再按[恢复指南](docs/auth-recovery.md)核对。原有不带计划 ID 的命令仍逐条提交。
+
+`todo stats --network` 可离线查看本机请求量、缓存命中率、重试耗时及最近限流记录。`todo doctor` 会联网检查授权，并显示已知冷却时间。详见[命令参考](docs/commands.md#网络统计)。
+
 ### 让 Agent 调用
 
 1. 用 `--json` 读取结果。搜索后保留完整的 `taskId`，不要从表格中猜测目标。

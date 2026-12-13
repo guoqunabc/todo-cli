@@ -1,4 +1,4 @@
-"""Plan changes first; apply them serially with per-task readback and history."""
+"""Plan changes first; submit approved groups with per-task readback and history."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from .changes import Change, create, nonblank, parse_content, positive, remove, 
 from .client import ApiError, AuthError
 from .credentials import CredentialError
 from .domain import (
+    TodoService,
     day_range,
     find_task,
     fmt_date,
@@ -34,14 +35,28 @@ from .errors import (
 from .state_store import PrivateStore
 
 
-def write_flags(parser):
+def write_flags(parser, *, planned=True):
     parser.add_argument("--dry-run", action="store_true", help="仅生成计划，不提交或保存")
     parser.add_argument("--yes", "-y", action="store_true", help="明确确认本次操作")
+    if planned:
+        parser.add_argument("--plan-id", type=nonblank, help="校验本次预览的账号、范围、版本和字段")
     parser.set_defaults(func=run)
+
+
+def group_option(parser):
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        choices=range(1, 6),
+        help="计划模式每次提交的最大条数（默认 5，1 为逐条）",
+    )
 
 
 def version_guard(parser):
     parser.add_argument("--expect-version", type=int, help="仅在单条任务当前版本与预览一致时提交")
+
+
+DUPLICATE_HELP = "拒绝同名同日待办；新增已完成任务时也检查已完成记录"
 
 
 def options(parser, *, adding):
@@ -55,7 +70,8 @@ def options(parser, *, adding):
     if adding:
         parser.add_argument("--sublist")
         parser.add_argument("--no-parse", action="store_true")
-        parser.add_argument("--check-duplicate", action="store_true", help="拒绝同名同日的未完成任务")
+        parser.add_argument("--complete", action="store_true", help="创建时标记为已完成")
+        parser.add_argument("--check-duplicate", action="store_true", help=DUPLICATE_HELP)
     else:
         parser.add_argument("--content", type=nonblank)
         group = parser.add_mutually_exclusive_group()
@@ -66,11 +82,14 @@ def options(parser, *, adding):
 def add_write_commands(sub):
     p = sub.add_parser("add", help="新增任务")
     p.add_argument("content", type=nonblank)
+    p.add_argument("--bind-account", action="store_true", help="预览时加载账号以生成计划 ID")
     options(p, adding=True)
     write_flags(p)
     p = sub.add_parser("import", help="从 JSON 数组批量录入")
     p.add_argument("file", help="文件名或 -（标准输入）")
-    p.add_argument("--check-duplicate", action="store_true")
+    p.add_argument("--bind-account", action="store_true", help="预览时加载账号以生成计划 ID")
+    group_option(p)
+    p.add_argument("--check-duplicate", action="store_true", help=DUPLICATE_HELP)
     write_flags(p)
     for name, label in [
         ("done", "标记完成"),
@@ -85,6 +104,8 @@ def add_write_commands(sub):
             options(p, adding=False)
         else:
             p.add_argument("task_id", nargs="*" if name == "postpone" else "+", type=nonblank)
+        if name in ("done", "undo", "postpone"):
+            group_option(p)
         version_guard(p)
         if name == "rm":
             p.add_argument("--force", "-f", action="store_true", help="仅精确 ID 可跳过确认")
@@ -114,6 +135,13 @@ def add_write_commands(sub):
 
 
 def read_tasks(service, args):
+    if (
+        getattr(args, "plan_id", None)
+        and args.cmd not in ("rm", "pending")
+        and not getattr(args, "overdue", False)
+    ):
+        # Guard cached inputs with both the live version and the reviewed plan digest.
+        return service.snapshot_fetch()
     return (
         service.snapshot_full(persist=False)
         if getattr(args, "dry_run", False)
@@ -127,6 +155,7 @@ def add_fields(service, item, preview):
     if service is None and item.cat is not None:
         service = get_service()
     fields = parse_content(item.content, item.due, item.remind, item.no_parse)
+    fields["complete"] = getattr(item, "complete", False)
     fields["standbyInt1"] = resolve_category(service, item.cat, writing=True, persist=not preview)
     for key, value in [
         ("taskDescribe", item.describe),
@@ -150,25 +179,17 @@ def import_rows(path):
         raise InputError(f"不能读取任务数组: {exc}") from exc
     if not isinstance(rows, list) or not rows:
         raise InputError("导入文件必须是非空 JSON 数组")
-    defaults = {
-        "due": None,
-        "remind": None,
-        "cat": None,
-        "describe": None,
-        "sublist": None,
-        "difficulty": None,
-        "no_parse": False,
-    }
+    defaults = dict.fromkeys(("due", "remind", "cat", "describe", "sublist", "difficulty"))
+    defaults.update(no_parse=False, complete=False)
+    allowed = defaults.keys() | {"content"}
     for index, row in enumerate(rows, 1):
         if isinstance(row, str):
             row = {"content": row}
-        if (
-            not isinstance(row, dict)
-            or "content" not in row
-            or row.keys() - defaults.keys() - {"content"}
-        ):
+        if not isinstance(row, dict) or "content" not in row or row.keys() - allowed:
             raise InputError(f"第 {index} 项缺少 content 或含未知字段")
         item = argparse.Namespace(**{**defaults, **row})
+        if type(item.complete) is not bool:
+            raise InputError(f"第 {index} 项 complete 必须为布尔值")
         if (
             type(item.no_parse) is not bool
             or (
@@ -178,7 +199,7 @@ def import_rows(path):
             or any(
                 v is not None and not isinstance(v, str)
                 for k, v in row.items()
-                if k not in ("difficulty", "no_parse")
+                if k not in ("difficulty", "no_parse", "complete")
             )
         ):
             raise InputError(f"第 {index} 项字段类型或重要程度有误")
@@ -196,12 +217,15 @@ def additions(args, service):
     items = import_rows(args.file) if args.cmd == "import" else [args]
     plans = []
     check = getattr(args, "check_duplicate", False)
-    seen = {identity(t) for t in read_tasks(service, args) if is_active(t)} if check else set()
+    existing = read_tasks(service, args) if check else []
+    seen = {identity(t) for t in existing if is_active(t)}
+    completed = {identity(t) for t in existing if t.get("complete") and not is_deleted(t)}
     for item in items:
         fields = add_fields(service, item, preview)
-        if check and identity(fields) in seen:
-            raise ConflictError(f"检测到同名同日待办：{fields['taskContent']}")
-        seen.add(identity(fields))
+        key = identity(fields)
+        if check and (key in seen or (fields["complete"] and key in completed)):
+            raise ConflictError(f"检测到同名同日任务：{fields['taskContent']}")
+        seen.add(key)
         uid = service.credentials.user_id if service else 0
         task_id = f"preview-{len(plans) + 1}" if preview else gen_task_id(uid)
         plans.append(create(task_id, uid, fields))
@@ -297,7 +321,10 @@ def targets(args, tasks, now):
     if (
         deleting
         and unattended
-        and any(q not in (t["taskId"], short_id(t["taskId"])) for q, t in zip(ids, selected))
+        and any(
+            q not in (t["taskId"], short_id(t["taskId"]))
+            for q, t in zip(ids, selected, strict=False)
+        )
     ):
         raise InputError("跳过确认或批量删除必须使用完整 ID 或六位短码")
     return selected, when
@@ -341,6 +368,14 @@ def build_changes(args, service, tasks):
     return plans
 
 
+def duplicate(change, task):
+    return (
+        not is_deleted(task)
+        and (change.task.get("complete") or is_active(task))
+        and identity(task) == identity(change.task)
+    )
+
+
 def verify_current(change, tasks):
     if change.source_id:
         for live in tasks:
@@ -357,7 +392,25 @@ def verify_current(change, tasks):
             raise ConflictError(f"任务已变化，停止提交：{change.id}")
 
 
-def commit_one(service, store, change, before_send):
+def can_revert(change, observed, version, warnings):
+    """Matching the intended effect is weaker than proving a full record safe to undo."""
+    from .recovery import _fields
+
+    if observed is None:
+        return change.task["status"] == "delete"
+    if version is None or observed.get("version") != version:
+        warnings.append("回读版本与确认版本不一致，禁止自动撤回本次操作")
+        return False
+    try:
+        if _fields(change.task) == _fields(observed):
+            return True
+    except InputError:
+        pass
+    warnings.append("回读时存在计划外的字段差异，禁止自动撤回本次操作")
+    return False
+
+
+def commit_one(service, store, change, before_send, on_ack):
     operation = (
         store.record(change.before, change.task, change.action, verified=False) if store else None
     )
@@ -369,18 +422,15 @@ def commit_one(service, store, change, before_send):
         return change.verify(tasks)
 
     before_send(operation)
-    outcome = service.mutate(change.task, verify)
+    if isinstance(service, TodoService):
+        outcome = service.mutate(change.task, verify, on_ack=on_ack)
+    else:
+        # Compatibility with providers implementing the original two-argument interface.
+        outcome = service.mutate(change.task, verify)
     warnings = [outcome.warning] if outcome.warning else []
     if store:
         after = observed or dict(change.task, version=outcome.version)
-        reversible = outcome.verified
-        if (
-            observed
-            and outcome.version is not None
-            and observed.get("version", outcome.version) != outcome.version
-        ):
-            reversible = False
-            warnings.append("回读时已存在更新的版本，禁止自动撤回本次操作")
+        reversible = outcome.verified and can_revert(change, observed, outcome.version, warnings)
         try:
             store.finalize(operation, after, verified=reversible)
         except (DomainError, OSError) as exc:
@@ -397,11 +447,41 @@ def commit_one(service, store, change, before_send):
     )
 
 
+def _category_names(service, plans, *, refresh=False):
+    """Only bind explicitly assigned categories, not unrelated categories in the account."""
+    from .cli import _categories
+
+    ids = {p.expected["standbyInt1"] for p in plans if p.expected.get("standbyInt1")}
+    if not ids:
+        return {}
+    categories = _categories(service, refresh=refresh, persist=False)
+    names = {}
+    for category_id in ids:
+        category = categories.get(category_id)
+        if not category or category.get("delete") or category.get("deleting"):
+            raise ConflictError("目标分类已不存在，请重新预览")
+        names[category_id] = category["categoryName"]
+    return names
+
+
+def recheck_categories(args, service, group):
+    # Category edits need not advance the task version. Reuse one lookup per group.
+    current = _category_names(service, group, refresh=True)
+    if any(args.category_names.get(key) != name for key, name in current.items()):
+        raise ConflictError("目标分类已更名，请重新预览")
+
+
 def execute(args, service, plans: list[Change], *, require_confirm=False, batch=None):
     from .cli import confirm, emit, get_history
 
     if len({p.id for p in plans}) != len(plans):
         raise InputError("计划中存在重复任务 ID")
+    digest = None
+    if batch is None and hasattr(args, "plan_id"):
+        from .plan import check
+
+        args.category_names = _category_names(service, plans)
+        digest = check(service, plans, args)
     results = [
         dict(
             p.summary(),
@@ -414,6 +494,12 @@ def execute(args, service, plans: list[Change], *, require_confirm=False, batch=
     preview = getattr(args, "dry_run", False)
     lines = [p.describe() if p.expected else f"{p.id} 无需变更" for p in plans]
     count = sum(bool(p.expected) for p in plans)
+    if preview and not digest and service is None and args.cmd in ("import", "add"):
+        lines.append("免凭证预览未绑定账号；需要计划 ID 时请加 --bind-account 重新预览。")
+    if preview and digest:
+        for key, name in sorted(args.category_names.items()):
+            lines.append(f"目标分类：{key}  {name}")
+        lines.append(f"计划 ID：{digest}（使用此计划时每组最多 {args.batch_size} 条）")
     if preview or not count:
         for r in results:
             if r["status"] == "pending":
@@ -422,6 +508,15 @@ def execute(args, service, plans: list[Change], *, require_confirm=False, batch=
             args,
             {
                 "dry_run": preview,
+                **(
+                    {
+                        "plan_id": digest,
+                        "batch_size": args.batch_size,
+                        "category_names": args.category_names,
+                    }
+                    if digest
+                    else {}
+                ),
                 "affected": count,
                 "results": results,
                 "committed": False,
@@ -431,7 +526,9 @@ def execute(args, service, plans: list[Change], *, require_confirm=False, batch=
         )
         return
     needs_confirmation = require_confirm or len(plans) > 1 or getattr(args, "overdue", False)
-    prompted = needs_confirmation and not (getattr(args, "yes", False) or getattr(args, "force", False))
+    prompted = needs_confirmation and not (
+        getattr(args, "yes", False) or getattr(args, "force", False)
+    )
     if prompted:
         if getattr(args, "json", False) or getattr(args, "file", None) == "-":
             raise InputError("需要明确确认，请先 --dry-run 查看计划，再用 --yes 提交")
@@ -439,6 +536,8 @@ def execute(args, service, plans: list[Change], *, require_confirm=False, batch=
         if not confirm(f"确认提交 {count} 条变更？"):
             print("已取消。")
             return
+    if prompted and digest:
+        recheck_categories(args, service, plans)
     store = get_history(service)
     if prompted and len(plans) > 1 and any(p.before is not None for p in plans):
         # Do not persist a plan that already became stale during the user prompt.
@@ -456,7 +555,7 @@ def execute(args, service, plans: list[Change], *, require_confirm=False, batch=
 
 
 def _submit(args, service, plans, results, store, batch, stack):
-    from .cli import emit, error_info
+    from .cli import error_info
     from .pending import start
 
     tracked = store is not None and (
@@ -464,6 +563,11 @@ def _submit(args, service, plans, results, store, batch, stack):
     )
     if batch is None and tracked:
         batch = start(stack, service, store, plans, args.cmd)
+    if batch and not batch.checks and getattr(args, "plan_id", None) and args.batch_size > 1:
+        from .bulk import submit_groups
+
+        failure, warnings, text = submit_groups(args, service, store, batch, plans, results)
+        return _report(args, results, batch, failure, warnings, text)
     failed = None
     warnings = []
     text = []
@@ -483,6 +587,8 @@ def _submit(args, service, plans, results, store, batch, stack):
             continue
         sent = False
         try:
+            if index and getattr(args, "plan_id", None) and args.cmd == "import":
+                recheck_categories(args, service, [change])
             if batch and batch.checks:
                 batch.recheck(service, index)
                 # Preserve every approved absolute date and ID, but refresh the edit timestamp.
@@ -490,7 +596,9 @@ def _submit(args, service, plans, results, store, batch, stack):
                     from dataclasses import replace
                     from time import time_ns
 
-                    change = replace(change, task=dict(change.task, updateTime=time_ns() // 1_000_000))
+                    change = replace(
+                        change, task=dict(change.task, updateTime=time_ns() // 1_000_000)
+                    )
             elif change.source_id or change.before is not None:
                 # Recheck each target, including the first non-interactive item.
                 destructive = args.cmd in ("restore", "revert", "rm") or (
@@ -499,7 +607,7 @@ def _submit(args, service, plans, results, store, batch, stack):
                 latest = service.snapshot_full() if destructive else service.snapshot_fetch()
                 verify_current(change, latest)
             elif getattr(args, "check_duplicate", False) and any(
-                is_active(t) and identity(t) == identity(change.task) for t in service.snapshot_fetch()
+                duplicate(change, t) for t in service.snapshot_fetch()
             ):
                 raise ConflictError("提交前出现同名同日任务，停止新增")
 
@@ -510,18 +618,29 @@ def _submit(args, service, plans, results, store, batch, stack):
                 entry["operation_id"] = operation
                 sent = True
 
-            results[index] = row = commit_one(service, store, change, before_send)
+            def on_ack(version, current=batch, position=index, entry=row):
+                entry.update(committed=True, version=version, status="unverified")
+                if current:
+                    current.mark_many(
+                        [(position, "in_flight", entry["operation_id"])],
+                        versions={position: version},
+                    )
+
+            results[index] = row = commit_one(service, store, change, before_send, on_ack)
         except (ApiError, CredentialError, DomainError, OSError, KeyboardInterrupt) as exc:
             failed = error_info(exc)
-            unknown = sent and not isinstance(
-                exc, (AuthError, MutationRejectedError, WriteVerificationError)
-            )
-            mismatch = isinstance(exc, WriteVerificationError)
-            row.update(
-                status="unknown" if unknown else "mismatch" if mismatch else "failed",
-                committed=None if unknown else mismatch,
-                error=failed,
-            )
+            if isinstance(exc, WriteVerificationError):
+                row.update(status="mismatch", committed=True)
+            elif row["committed"] is not True:
+                unknown = (
+                    sent
+                    and not getattr(exc, "push_not_sent", False)
+                    and not isinstance(exc, (AuthError, MutationRejectedError))
+                )
+                row.update(
+                    status="unknown" if unknown else "failed", committed=None if unknown else False
+                )
+            row["error"] = failed
             if batch:
                 try:
                     batch.mark(index, row["status"])
@@ -559,9 +678,23 @@ def _submit(args, service, plans, results, store, batch, stack):
         else:
             text.append("  状态: 云端已提交，状态核验待后续刷新")
             if any(p.expected for p in plans[index + 1 :]):
-                failed = {"code": "verification_pending", "message": "为避免重复操作，剩余任务未执行"}
+                failed = {
+                    "code": "verification_pending",
+                    "message": "为避免重复操作，剩余任务未执行",
+                }
+    return _report(args, results, batch, failed, warnings, text)
+
+
+def _report(args, results, batch, failed, warnings, text):
+    from .cli import emit
+
     data = {
         "ok": not failed,
+        "skipped_count": sum(r["status"] == "skipped" for r in results),
+        "unknown_count": sum(r["committed"] is None for r in results),
+        "pending_verification_count": sum(r["status"] == "unverified" for r in results),
+        "mismatch_count": sum(r["status"] == "mismatch" for r in results),
+        "failed_count": sum(r["status"] == "failed" for r in results),
         "dry_run": False,
         "results": results,
         "warnings": warnings,
@@ -591,11 +724,22 @@ def _submit(args, service, plans, results, store, batch, stack):
 def run(args):
     from .cli import emit, get_service
 
+    if getattr(args, "plan_id", None) and args.dry_run:
+        raise InputError("预览时不要指定 --plan-id")
+    if getattr(args, "batch_size", None) is not None and not (args.dry_run or args.plan_id):
+        raise InputError("请先按相同 --batch-size 预览，再使用 --plan-id 提交")
+    args.batch_size = (args.batch_size or 5) if hasattr(args, "batch_size") else 1
     if args.cmd in ("add", "import"):
         # A plain preview can be used on a machine with no configured account.
         local = getattr(args, "dry_run", False) and not getattr(args, "check_duplicate", False)
-        service = None if local else get_service()
-        return execute(args, service, additions(args, service), require_confirm=args.cmd == "import")
+        service = None if local and not getattr(args, "bind_account", False) else get_service()
+        plans = additions(args, service)
+        if service is None and any(p.task.get("standbyInt1") for p in plans):
+            service = get_service()
+            # An offline import may first encounter a category halfway through the file.
+            for change in plans:
+                change.task["userId"] = service.credentials.user_id
+        return execute(args, service, plans, require_confirm=args.cmd == "import")
     service = get_service()
     if args.cmd == "sub" and args.action == "list":
         from .task_ops import sub_items
@@ -604,7 +748,9 @@ def run(args):
         items = sub_items(task)
         text = "\n".join(f"{i['index']}. [{'x' if i['done'] else ' '}] {i['title']}" for i in items)
         return emit(
-            args, {"task_id": task["taskId"], "items": items, "total": len(items)}, text or "(无子任务)"
+            args,
+            {"task_id": task["taskId"], "items": items, "total": len(items)},
+            text or "(无子任务)",
         )
     plans = build_changes(args, service, read_tasks(service, args))
     execute(

@@ -13,9 +13,9 @@ from datetime import datetime
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from . import __version__, auth, queries, writes
+from . import __version__, auth, network, queries, writes
 from .changes import nonblank, parse_content
-from .client import ApiError, AuthError, ProtocolError, TransportError
+from .client import ApiError, AuthError, ProtocolError, RateLimitError, TransportError
 from .credentials import CredentialError, load_credentials
 from .domain import TodoService, fmt_date, fmt_time, gen_task_id
 from .errors import (
@@ -83,6 +83,11 @@ def _finish():
         return {}, []
     outcome = client.auth_result
     data, warnings = auth.record(creds, client.api_base, outcome)
+    # Only persist observations accepted above. A failed profile change has no bound client.
+    try:
+        network.flush()
+    except (DomainError, OSError):
+        warnings.append("本次网络统计未能保存")
     if outcome == "ok" and not ctx.extra:
         try:
             auth.pin(creds)
@@ -121,6 +126,10 @@ def resolve_category(service, name_or_id, *, writing=False, persist=True):
         if writing
         else _categories(service)
     )
+    if writing:
+        categories = {
+            k: c for k, c in categories.items() if not c.get("delete") and not c.get("deleting")
+        }
     if name.isdecimal():
         if int(name) in categories:
             return int(name)
@@ -147,7 +156,9 @@ def emit(args, data, text):
     warnings = list(data.get("warnings", [])) + notices
     if ctx and ctx.offline and isinstance(ctx.service, OfflineService):
         snapshot = ctx.service.metadata
-        stamp = datetime.fromtimestamp(snapshot["saved_at"]).astimezone().isoformat(timespec="seconds")
+        stamp = (
+            datetime.fromtimestamp(snapshot["saved_at"]).astimezone().isoformat(timespec="seconds")
+        )
         data.update(offline=True, snapshot=snapshot)
         warnings.append(f"离线只读：快照时间 {stamp}，数据可能已过期")
     if ctx and ctx.service and ctx.service.last_cache_warning:
@@ -173,6 +184,7 @@ def error_info(exc):
         (CredentialError, "credentials"),
         (OfflineCacheError, "offline_cache"),
         (AuthError, "auth"),
+        (RateLimitError, "rate_limited"),
         (TransportError, "network"),
         (ProtocolError, "protocol"),
         (TaskNotFoundError, "not_found"),
@@ -188,6 +200,8 @@ def error_info(exc):
     ]
     code = next((c for cls, c in codes if isinstance(exc, cls)), "domain")
     info = {"code": code, "message": str(exc) or "操作中断，请先核对远端状态"}
+    if isinstance(exc, RateLimitError):
+        info["retry_after"] = exc.retry_after
     if getattr(exc, "hint", None):
         info["hint"] = exc.hint
     if isinstance(exc, AmbiguousTaskError):
@@ -215,6 +229,15 @@ def doctor(args):
     version = _installed_app_version()
     data = {"app_version": version, "authenticated": False, "source": None}
     lines = [f"macOS 应用版本: {version or '未检测到'}"]
+
+    def report():
+        try:
+            data["network"] = network.snapshot()
+            lines.append(queries.cooldown_text(data["network"]))
+        except (DomainError, OSError):
+            data["warnings"] = ["本机网络统计不可用，无法判断限流冷却时间"]
+        emit(args, data, "\n".join(lines))
+
     try:
         service = get_service()
         c = service.credentials
@@ -231,24 +254,28 @@ def doctor(args):
             message = str(exc)
         elif isinstance(exc, AuthError):
             message = "云端鉴权失败，现有凭证已失效"
+        elif isinstance(exc, RateLimitError):
+            message = "云端限流（429），暂时无法确认凭证"
         elif isinstance(exc, TransportError):
             message = "云端连接失败，暂时无法确认凭证"
         else:
             message = "云端接口返回异常，暂时无法确认凭证"
+        error = error_info(exc)
         hint = {
             "credentials": getattr(exc, "hint", None)
             or "检查所选凭证来源；若已保存到钥匙串，预览 todo auth recover --dry-run",
             "auth": "请通过官方途径重新授权并更新凭证，已撤销的旧令牌不能恢复。",
+            "rate_limited": exc.hint,
             "network": "检查连接后重试只读验证；已授权离线读取时可使用 todo today --offline。",
-        }.get(error_info(exc)["code"], "请检查服务端响应兼容性，不要重复提交写操作。")
-        data.update(ok=False, error={"code": error_info(exc)["code"], "message": message, "hint": hint})
-        emit(args, data, "\n".join(lines))
+        }.get(error["code"], "请检查服务端响应兼容性，不要重复提交写操作。")
+        data.update(ok=False, error={**error, "message": message, "hint": hint})
+        report()
         if not args.json:
             print(f"✗ {message}\n  {hint}", file=sys.stderr)
         raise SystemExit(1) from exc
     data.update(authenticated=True, server_version=server)
     lines.append(f"云端鉴权: 通过（任务同步版本 {server}）")
-    emit(args, data, "\n".join(lines))
+    report()
 
 
 def account(args):
@@ -341,7 +368,9 @@ def main(argv=None):
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv in (["--version", "--json"], ["--json", "--version"]):
             print(
-                json.dumps({"ok": True, "command": "version", "version": __version__, "warnings": []})
+                json.dumps(
+                    {"ok": True, "command": "version", "version": __version__, "warnings": []}
+                )
             )
             return
         args = build_parser().parse_args(argv)
@@ -350,11 +379,12 @@ def main(argv=None):
         ctx.preview = getattr(args, "dry_run", False) or (
             args.cmd == "pending" and not getattr(args, "yes", False)
         )
-        try:
-            args.func(args)
-        except (CredentialError, ApiError, DomainError, OSError, KeyboardInterrupt) as exc:
-            exc.observation = _finish()
-            raise
+        with network.collect(enabled=not (ctx.preview or ctx.offline)):
+            try:
+                args.func(args)
+            except (CredentialError, ApiError, DomainError, OSError, KeyboardInterrupt) as exc:
+                exc.observation = _finish()
+                raise
     finally:
         _context.reset(token)
 

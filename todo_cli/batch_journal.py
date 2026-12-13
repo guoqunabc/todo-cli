@@ -109,7 +109,7 @@ def _change(item):
 
 def _validate_item(item, uid):
     """从允许的修改字段重算整个待发对象，连同未修改的服务端字段一起比对。"""
-    _require(isinstance(item, dict) and item.keys() == _ITEM)
+    _require(isinstance(item, dict) and item.keys() in (_ITEM, _ITEM | {"ack_version"}))
     status, operation = item["status"], item["operation_id"]
     _require(isinstance(status, str) and status in _STATUSES)
     if operation is not None:
@@ -117,6 +117,9 @@ def _validate_item(item, uid):
     change = _change(item)
     before, task, expected = change.before, change.task, change.expected
     _require(isinstance(task, dict) and isinstance(expected, dict) and _label(change.action))
+    if "ack_version" in item:
+        _require(status in _UNCERTAIN | {"verified"} and valid_version(item["ack_version"]))
+        _require(valid_version(task.get("version")) and item["ack_version"] >= task["version"])
     _require((status == "unchanged") == (not expected))
     _check_owner(task, uid)
     _require(isinstance(task.get("taskContent"), str) and task["taskContent"].strip())
@@ -148,12 +151,16 @@ def _validate_item(item, uid):
 
 def _identity(task):
     title, due = task.get("taskContent"), task.get("todoTime")
-    if not isinstance(title, str) or not title.strip() or (due is not None and not valid_version(due)):
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or (due is not None and not valid_version(due))
+    ):
         return None
     return title.strip().casefold(), due or 0
 
 
-def _classify(change, status, remote, names, sources):
+def _classify(change, status, remote, names, sources, ack_version=None):
     if status in _FINAL:
         return status, "已核验，跳过" if status == "verified" else "无需变更，跳过"
     live = remote.get(change.id)
@@ -163,6 +170,10 @@ def _classify(change, status, remote, names, sources):
         floor = change.task["version"]
         version = live.get("version") if deleting else live.get("version", floor)
         current = valid_version(version) and (version > floor if deleting else version >= floor)
+        if ack_version is not None:
+            current = current and valid_version(live.get("version")) and version >= ack_version
+        elif status in _UNCERTAIN:
+            current = current and version > floor
         if current and change.verify([live]):
             return "verified", "远端已符合计划"
     if status in _UNCERTAIN:
@@ -236,7 +247,9 @@ class BatchJournal:
             key = item["task"]["taskId"]
             _require(key not in ids, "批次含重复任务 ID")
             ids.add(key)
-        _require(not any(item["source_id"] in ids for item in data["items"]), "重建来源与批次目标冲突")
+        _require(
+            not any(item["source_id"] in ids for item in data["items"]), "重建来源与批次目标冲突"
+        )
 
     def create(self, plans: list[Change], command: str) -> str:
         _require(isinstance(plans, list) and plans and all(isinstance(p, Change) for p in plans))
@@ -280,7 +293,20 @@ class BatchJournal:
 
     def mark(self, batch_id, index: int, status: str, *, operation_id=None) -> None:
         """failed 仅供调用方明确确认未提交时使用。中断或响应丢失必须用 unknown。"""
+        self.mark_many(batch_id, [(index, status, operation_id)])
+
+    def mark_many(self, batch_id, changes, *, versions=None):
+        """Persist all in-flight IDs before sending any part of one HTTP request."""
         data = self.load(batch_id)
+        for index, status, operation_id in changes:
+            self._transition(data, index, status, operation_id)
+            if versions and index in versions:
+                data["items"][index]["ack_version"] = versions[index]
+        self._validate(batch_id, data)
+        self._store.write(self._key(batch_id), data)
+
+    @staticmethod
+    def _transition(data, index, status, operation_id):
         _require(type(index) is int and 0 <= index < len(data["items"]), "批次序号无效")
         _require(isinstance(status, str) and status in _STATUSES, "批次状态无效")
         item = data["items"][index]
@@ -296,8 +322,6 @@ class BatchJournal:
         item["status"] = status
         if operation_id is not None or (old in _RETRYABLE and status == "in_flight"):
             item["operation_id"] = operation_id
-        self._validate(batch_id, data)
-        self._store.write(self._key(batch_id), data)
 
     def reconcile(self, batch_id, tasks: list[dict], *, persist=False) -> list[dict]:
         """传入当前账号的完整稳定快照。仅 persist=True 会保存新核验通过的项。"""
@@ -316,7 +340,9 @@ class BatchJournal:
         rows, changed = [], False
         for index, item in enumerate(data["items"]):
             change = _change(item)
-            status, reason = _classify(change, item["status"], remote, names, sources)
+            status, reason = _classify(
+                change, item["status"], remote, names, sources, item.get("ack_version")
+            )
             rows.append({"index": index, "task_id": change.id, "status": status, "reason": reason})
             if persist and status == "verified" and item["status"] != status:
                 item["status"] = status

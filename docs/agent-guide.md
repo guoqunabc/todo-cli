@@ -1,8 +1,8 @@
-# todo-cli v1.1.0｜AI Agent 调用协议
+# todo-cli v1.2.0｜AI Agent 调用协议
 
 只在用户授权的账号和范围内查询。**先预览，说明对象、数量、字段前后值和时间，再取得明确授权，最后提交一次。** 单条命令可能直接写入云端并同步到其他设备。`--yes` 只跳过程序确认，不能代替用户授权。
 
-下文数据均为虚构。`todo` 可替换为仓库根目录下的 `python3 -B -m todo_cli`。只有第一节的命令可直接用于无凭证离线验证。
+下文数据均为虚构。`todo` 可替换为仓库根目录下的 `python3 -B -m todo_cli`。第一节的命令和 `stats --network` 可免凭证离线运行。
 
 ## 1. 离线检查新增计划
 
@@ -38,6 +38,20 @@ todo --json done tid_42Ab3dE6_1900000000000 --expect-version 17
 
 `done`、`undo`、`update`、`rm`、`postpone` 和子任务写入可约束指定的单条任务。缺少版本、版本冲突或计划有变就停止，重新查询、预览并确认。多目标和 `--overdue` 不支持此约束；需要逐条保护时，按已确认的 ID 和版本串行提交。删除、批量、导入、撤回和恢复等需确认的 JSON 写入，授权后才可加 `--yes`。
 
+### 批量录入和修改
+
+导入时直接用 `complete: true` 标记已完成项。不要先新增再批量勾选。普通待办可用 `false` 或省略。`--check-duplicate` 会为已完成项同时检查同名同日的待办和已完成记录。
+
+```sh
+todo import tasks.json --check-duplicate --dry-run --json
+# 逐项核对 changes 和 batch_size，获得明确授权后才使用对应的 PLAN_ID：
+todo import tasks.json --check-duplicate --plan-id "$PLAN_ID" --yes --json
+```
+
+`plan_id` 是此次预览的内容摘要。它校验账号、目标、版本和变更，不代表用户授权，也不是防重放凭据。使用 `-` 读标准输入时两次传入相同内容。预览无 `plan_id` 时，若为免凭证新增预览，用 `--bind-account` 重新预览并确认。指定分类时，核对 `category_names` 中 ID 对应的名称。遇到 `conflict` 不得删掉 `--plan-id` 强行提交。
+
+`import`、`done`、`undo`、`postpone` 携带计划 ID 时，默认每组最多 5 条。需要逐条停止时，在预览和提交中都加 `--batch-size 1`。未传计划 ID 的旧命令保持逐条提交。删除和恢复仍逐条执行。
+
 ## 3. 逐项判断结果，禁止自动重试写入
 
 同时检查退出码和 stdout 的单个 JSON 对象。即使退出非零，也要读取 `error.code`、`warnings` 和已有的 `results[]`。参数或计划校验失败时可能没有 `results`。单条实际提交还会把该行字段复制到顶层，预览和全无变更时不要依赖这些字段。
@@ -51,7 +65,11 @@ todo --json done tid_42Ab3dE6_1900000000000 --expect-version 17
 | `unknown` | 结果未知，`committed=null`。不可当作未写入。 |
 | `failed` / `skipped` | 本项失败 / 本项未执行。保留错误原因，分别报告。 |
 
-批量按顺序执行，遇错或核验待定会停止后续变更，已提交项不会自动回滚。例如 `verified → failed → skipped` 表示第一条已生效，第三条未执行。分别报告 `committed_count` 和 `verified_count`（若有），不要重放整批。
+分组提交时，`results[].group` 从 1 开始。**同组某项失败后，同组其他项仍可能成功。** 后续组停止发送，已写入的任务不会回滚。报告 `committed_count`、`verified_count`、`pending_verification_count`、`unknown_count`、`mismatch_count`、`failed_count` 和 `skipped_count`。已提交数包含已核验、待核验和回读不符项，不要重复累加。
+
+`rate_limited` 表示收到限流响应。`error.retry_after` 是建议等待秒数，`null` 表示未知。先用 `todo stats --network --json` 离线查看冷却和近期事件。不要反复执行会联网的 `doctor`。写入受限时依照逐条状态和 `batch_id` 核对，不能直接重发。账号预检被限流时，未发送的任务为 `failed`；收到写入回执后，回读被限流的任务为 `unverified`。若写请求本身结果不明，则为 `unknown`。顶层错误优先报告用户中断或限流，不代表整组结果相同。
+
+任务已达到预期状态，不代表可以安全撤回。若回读时发现计划外的字段变化（例如其他设备修改了描述），即使写入结果为 `verified`，历史也会禁止自动撤回。
 
 遇到超时、中断、输出缺失或核验异常，先用 `show --refresh` 或 `search --all --refresh` 只读核对。无法确认就报告未知。任何补做或撤回都需重新预览并取得授权。
 

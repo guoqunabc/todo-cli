@@ -44,6 +44,13 @@ class TrackedBatch:
             self.checks = rows
             raise ConflictError("提交前可执行范围已变化，停止恢复，请重新预览")
 
+    def mark_many(self, changes, *, versions=None):
+        self.journal.mark_many(
+            self.batch_id,
+            [(self.indices[i], status, op) for i, status, op in changes],
+            versions={self.indices[i]: v for i, v in (versions or {}).items()},
+        )
+
     def mark(self, index, status, operation_id=None):
         self.journal.mark(self.batch_id, self.indices[index], status, operation_id=operation_id)
 
@@ -121,7 +128,11 @@ def _repair_history(history, batch, tasks, rows):
         live = remote.get(row["task_id"])
         if saved["verified"]:
             continue
-        if not live or saved["before"] != prev["before"] or saved["after"]["taskId"] != row["task_id"]:
+        if (
+            not live
+            or saved["before"] != prev["before"]
+            or saved["after"]["taskId"] != row["task_id"]
+        ):
             raise ConflictError("批次与原历史记录不一致，无法确认恢复")
         version = live.get("version")
         original = prev["task"].get("version", 0)
@@ -131,9 +142,17 @@ def _repair_history(history, batch, tasks, rows):
             # A finalized, non-reversible record may predate its journal marker
             # if the process died after a newer remote revision was observed.
             or (
-                prev["status"] in ("in_flight", "unknown") and saved["after"].get("version") != original
+                prev["status"] in ("in_flight", "unknown")
+                and saved["after"].get("version") != original
             )
-            or (prev["status"] == "unverified" and saved["after"].get("version") != version)
+            or ("ack_version" in prev and prev["ack_version"] != version)
+            or (
+                prev["status"] == "unverified"
+                and saved["after"].get("version") != version
+                and not (
+                    prev.get("ack_version") == version and saved["after"].get("version") == original
+                )
+            )
             or _fields(live) != _fields(prev["task"])
         ):
             row["history_status"] = "manual_check"
@@ -166,12 +185,12 @@ def run(args):
         plans = journal.plans(bid)
         rows = [
             dict(p.summary(), index=i, status=entry["status"], operation_id=entry["operation_id"])
-            for i, (p, entry) in enumerate(zip(plans, batch["items"]))
+            for i, (p, entry) in enumerate(zip(plans, batch["items"], strict=False))
         ]
         return emit(
             args,
             {"batch_id": bid, "original_command": batch["command"], "results": rows},
-            "\n".join(f"{r['status']}  {p.describe()}" for r, p in zip(rows, plans)),
+            "\n".join(f"{r['status']}  {p.describe()}" for r, p in zip(rows, plans, strict=False)),
         )
     resume = args.action == "resume"
     if resume and not args.dry_run and not (args.yes and args.plan_id):
@@ -200,10 +219,13 @@ def run(args):
             journal.reconcile(bid, tasks, persist=True)
         if resume and args.yes and ready:
             return execute(
-                args, service, [plans[i] for i in ready], batch=TrackedBatch(journal, bid, ready, rows)
+                args,
+                service,
+                [plans[i] for i in ready],
+                batch=TrackedBatch(journal, bid, ready, rows),
             )
         descriptions = []
-        for r, p in zip(rows, plans):
+        for r, p in zip(rows, plans, strict=False):
             if r["status"] == "ready":
                 r.update(p.summary())
                 descriptions.append("ready  " + p.describe())

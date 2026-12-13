@@ -26,3 +26,4 @@ auth_*.json
 batch_*.json
 *.keychain
 *.keychain-db
+network.json

@@ -26,6 +26,15 @@ todo pending resume "$BATCH_ID" --dry-run --json
 
 [授权与批次恢复指南](auth-recovery.md)涵盖所有配置选项、通知、授权失败判断和恢复步骤。`--offline` 须先开启并保存快照，只支持读取。
 
+## 网络统计
+
+`todo stats --network [--json]` 只读本机统计，不读取凭证，不要求离线授权。`todo doctor --json` 会联网，并在 `network` 中包含本次检查。统计从安装此版本起累计，范围是本机当前系统用户，多个 Todo 账号共用，不反映服务端总配额。
+
+- `requests` 和 `by_endpoint` 统计实际请求次数，含重试。`request_ms` 是请求耗时，`waits` 和 `wait_ms` 是重试等待次数和实际等待毫秒数。
+- `cache.tasks`、`cache.categories` 分别报告命中和未命中次数。`hit_rate` 为 0～1，无样本为 `null`。主动刷新不计入命中率。
+- `rate_limited` 是累计限流次数。`events` 最多保留 20 条，只含时间戳、接口简称和建议等待秒数。`cooldown_remaining` 是已知剩余秒数，0 不保证服务端已解除限制。
+- 记录保存在私有状态目录的 `network.json` 中，不记录账号、凭证、任务内容或请求 URL。预览和离线查询不写统计。收到 429 时查看 `error.retry_after`，无可信等待时间为 `null`。此版本不会自动重发遇到 429 的请求。
+
 ## 查询与修改
 
 ### 查询
@@ -73,7 +82,9 @@ todo add "核对项目材料" --due 2027-05-15 --remind "2027-05-15 09:30" --des
 todo add "买牛奶" --no-parse --dry-run  # 把内容当字面量，不做时间提取
 ```
 
-完整 add 选项：`--describe` / `--due` / `--remind` / `--cat` / `--difficulty 0-5` / `--sublist` / `--no-parse` / `--check-duplicate` / `--dry-run`
+`todo add "整理资料" --complete --dry-run` 预览直接创建已完成任务。提交后会检查完成状态，不会自动补发 `done`。
+
+完整 add 选项：`--complete` / `--plan-id` / `--bind-account` / `--describe` / `--due` / `--remind` / `--cat` / `--difficulty 0-5` / `--sublist` / `--no-parse` / `--check-duplicate` / `--dry-run`
 
 ### 状态变更（done / undo）
 
@@ -110,14 +121,19 @@ todo postpone --overdue --to tomorrow --dry-run
 todo import tasks.json --check-duplicate --dry-run
 ```
 
-`+N` 和 `--days N` 从各自原计划日期起算，无日期才从今天算。要把积压任务统一移到明天，请用 `--to tomorrow`。延期会同步平移提醒。`--check-duplicate` 会检查当前未完成任务及同批次的同名同日条目，但无法防止并发重复写入。
+`+N` 和 `--days N` 从各自原计划日期起算，无日期才从今天算。要把积压任务统一移到明天，请用 `--to tomorrow`。延期会同步平移提醒。`--check-duplicate` 检查同批次和云端同名同日的待办。新增已完成记录时还会检查已完成任务。查重无法消除其他设备同时新增的风险。
 
-批量命令会先检查整批输入，再逐条提交。任一条失败或无法核验，后续变更会停止，之前成功的变更不会回滚。导入、批量提交、删除、撤回和恢复需要确认。只有在确认范围后才传入 `--yes`。
+批量命令先检查整批输入。导入、批量提交、删除、撤回和恢复需要确认。只有在确认范围后才传入 `--yes`。
 
-`import` 接收 UTF-8 JSON 数组。文件名 `-` 表示标准输入。每项可以是标题，也可以是含 `content` 的对象。可选字段为 `due`、`remind`、`cat`、`describe`、`sublist`（字符串）、`difficulty`（0～5 的整数）和 `no_parse`（布尔值）。不接受服务端 ID 或原始同步字段。
+- `--dry-run --json` 返回 `plan_id` 时，提交可加 `--plan-id "$PLAN_ID"`。CLI 会校验账号、服务地址、目标顺序、已有任务版本、指定分类的 ID 与名称、变更内容和分组参数。输入或范围变化会拒绝提交。它不锁定日程，也不能防止重复提交新增计划。
+- 无分类且不查重时，`add`、`import` 默认支持免凭证预览，不返回计划 ID。加 `--bind-account` 可加载当前账号生成计划 ID。已有任务缺失版本时不要绕过校验。
+- 使用计划 ID 时，`import`、`done`、`undo`、`postpone` 默认每组最多 5 条。指定 `--batch-size 1` 至 `5` 时，两步须一致。每组共享提交和回读，按完整 ID 判定各条结果，组内不保证原子性。未变更项不占名额。导入时，下一组涉及的分类若已改名或删除，CLI 会在发送前停止。
+- 不传计划 ID 的旧流程、删除和中断恢复仍逐条提交。出现失败、结果未知或核验异常时停止下一组，已提交项不会自动回滚。用 `pending` 核对原批次。
+
+`import` 接收 UTF-8 JSON 数组。文件名 `-` 表示标准输入。每项可以是标题，也可以是含 `content` 的对象。可选字段为 `due`、`remind`、`cat`、`describe`、`sublist`（字符串）、`difficulty`（0～5 的整数）、`complete` 和 `no_parse`（布尔值，默认 `false`）。不接受服务端 ID 或原始同步字段。
 
 ```json
-["明早买早餐", {"content":"周会", "due":"next-monday", "remind":"14:00", "cat":"工作", "difficulty":4}]
+[{"content":"检查投影","complete":true}, "明早买早餐", {"content":"周会", "due":"next-monday", "remind":"14:00", "cat":"工作", "difficulty":4}]
 ```
 
 ### 子任务

@@ -11,6 +11,7 @@ from .domain import (
     _parse_sublist,
     fmt_date,
     fmt_time,
+    is_deleted,
     local_timezone,
     parse_due,
     parse_remind,
@@ -28,7 +29,11 @@ EDITABLE = (
     "complete",
 )
 LABELS = dict(
-    zip(EDITABLE, ("标题", "描述", "日期", "提醒", "分类 ID", "重要程度", "子任务", "已完成"))
+    zip(
+        EDITABLE,
+        ("标题", "描述", "日期", "提醒", "分类 ID", "重要程度", "子任务", "已完成"),
+        strict=False,
+    )
 )
 LABELS["delete"] = "删除"
 
@@ -68,6 +73,9 @@ def display(field, value):
 
 
 def matches_field(key, actual, expected):
+    if key == "complete":
+        # Older snapshots may represent the boolean switch as integer 0/1.
+        return type(actual) in (bool, int) and actual == expected
     if key == "snowAssess":
         return type(actual) is int and actual == expected
     if actual == expected:
@@ -98,7 +106,7 @@ class Change:
             return remote is None or remote.get("delete") is True
         return (
             remote is not None
-            and not remote.get("delete")
+            and not is_deleted(remote)
             and all(matches_field(k, remote.get(k), v) for k, v in self.expected.items())
         )
 
@@ -111,7 +119,8 @@ class Change:
             "before_version": old.get("version"),
             **({"source_id": self.source_id} if self.source_id else {}),
             "changes": {
-                key: {"before": old.get(key), "after": value} for key, value in self.expected.items()
+                key: {"before": old.get(key), "after": value}
+                for key, value in self.expected.items()
             },
         }
 
@@ -153,7 +162,8 @@ def create(task_id, user_id, fields, action="新增", *, source_id=None):
     }
     task.update(fields)
     expected = {
-        key: task[key] for key in ("taskContent", "todoTime", "reminderTime", "standbyInt1", "delete")
+        key: task[key]
+        for key in ("taskContent", "todoTime", "reminderTime", "standbyInt1", "delete")
     }
     expected.update(fields)
     return Change(None, task, expected, action, source_id)
@@ -166,5 +176,7 @@ def update(before, fields, action="更新"):
 
 
 def remove(before):
-    task = dict(before, status="delete", delete=True, deleting=True, updateTime=int(time.time() * 1000))
+    task = dict(
+        before, status="delete", delete=True, deleting=True, updateTime=int(time.time() * 1000)
+    )
     return Change(before, task, {"delete": True}, "删除")

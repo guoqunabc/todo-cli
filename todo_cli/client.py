@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-from .credentials import Credentials
+from . import network
+from .credentials import CredentialError, Credentials
+from .errors import DomainError
 
 API_BASE = "https://www.evestudio.cn"
 APP_VERSION_CODE = "311002"
@@ -36,6 +40,40 @@ class ProtocolError(ApiError):
 
 class TransportError(ApiError):
     pass
+
+
+class RateLimitError(ApiError):
+    """Explicit 429 rejection. Never enter the automatic transport retry path."""
+
+    def __init__(self, retry_after: int | None = None):
+        self.retry_after = retry_after
+        wait = f"{retry_after} 秒后" if retry_after is not None else "稍后"
+        super().__init__("服务端限流（429）", f"请{wait}再查询。写入结果请先核对，不要直接重发。")
+
+
+def parse_retry_after(value: object, *, now: float | None = None) -> int | None:
+    """Convert delay seconds or an HTTP date; never expose arbitrary header text."""
+    if not isinstance(value, str) or not value.isascii() or len(value) > 128:
+        return None
+    value = value.strip()
+    if value.isdecimal():
+        seconds = int(value)
+        return seconds if seconds < 2**31 else None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            return None
+        return max(0, math.ceil(date.timestamp() - (time.time() if now is None else now)))
+    except (ValueError, OverflowError, OSError, TypeError, IndexError):
+        return None
+
+
+def _rate_limit(path, headers):
+    # HTTPMessage can carry duplicate headers. Conflicting hints are not a reliable deadline.
+    values = [v for k, v in headers.items() if k.lower() == "retry-after"] if headers else []
+    seconds = parse_retry_after(values[0]) if len(values) == 1 else None
+    network.rate_limited(path, seconds)
+    return RateLimitError(seconds)
 
 
 class AmbiguousWriteError(ApiError):
@@ -63,7 +101,12 @@ def valid_tasks(tasks: object) -> bool:
     seen = set()
     for task in tasks:
         task_id = task.get("taskId") if isinstance(task, dict) else None
-        if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id or task_id in seen:
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or task_id.strip() != task_id
+            or task_id in seen
+        ):
             return False
         seen.add(task_id)
     return True
@@ -114,6 +157,10 @@ def _observed(method):
             result = method(self, *args, **kwargs)
         except AuthError:
             self.auth_result = "auth"
+            raise
+        except RateLimitError:
+            # A 429 says nothing about the validity of the current credential.
+            self.auth_result = None
             raise
         except (TransportError, AmbiguousWriteError):
             self.auth_result = "network"
@@ -171,7 +218,10 @@ class TodoClient:
         for attempt in range(1, attempts + 1):
             try:
                 request = urllib.request.Request(url, data=encoded_body, method="POST")
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with (
+                    network.measure(path),
+                    urllib.request.urlopen(request, timeout=self.timeout) as response,
+                ):
                     raw = response.read()
                 try:
                     payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -179,7 +229,7 @@ class TodoClient:
                     raise ProtocolError("服务端响应不是有效的 UTF-8") from exc
                 except (ValueError, RecursionError) as exc:
                     raise ProtocolError("服务端返回非 JSON", "API 可能已经升级") from exc
-                return self._unwrap(payload, path)
+                return self._unwrap(payload, path, getattr(response, "headers", None))
             except ProtocolError as exc:
                 if retryable:
                     raise
@@ -189,6 +239,8 @@ class TodoClient:
                 ) from exc
             except HTTPError as exc:
                 exc.close()
+                if exc.code == 429:
+                    raise _rate_limit(path, exc.headers) from None
                 if exc.code < 500:
                     raise ApiError(f"HTTP {exc.code} 错误") from exc
                 last_error = exc
@@ -204,7 +256,8 @@ class TodoClient:
                 delay = 0.5 * (2 ** (attempt - 1))
                 if self.retry_notifier:
                     self.retry_notifier(delay, attempt, attempts)
-                self.sleeper(delay)
+                with network.measure():
+                    self.sleeper(delay)
 
         raise TransportError(
             f"网络持续失败: {type(last_error).__name__}",
@@ -212,7 +265,7 @@ class TodoClient:
         ) from last_error
 
     @staticmethod
-    def _unwrap(payload: object, path: str) -> object:
+    def _unwrap(payload: object, path: str, headers=None) -> object:
         if not isinstance(payload, dict) or type(payload.get("ret")) is not bool:
             raise ProtocolError(f"API 响应格式错误: {path}")
         code = payload.get("code")
@@ -221,6 +274,8 @@ class TodoClient:
         if payload.get("msg") is not None and not isinstance(payload["msg"], str):
             raise ProtocolError(f"API 响应的 msg 格式错误: {path}")
         if not payload["ret"]:
+            if code == 429:
+                raise _rate_limit(path, headers)
             if code == 100:
                 raise AuthError(
                     "token 已失效（账号在其他设备登出或修改密码）",
@@ -268,7 +323,13 @@ class TodoClient:
                 self.before_push()
             except ProtocolError as exc:
                 # No request has been sent: an invalid identity check is not an ambiguous push.
-                raise ApiError("提交前账号核验未通过，未发起写请求") from exc
+                failure = ApiError("提交前账号核验未通过，未发起写请求")
+                failure.push_not_sent = True
+                raise failure from exc
+            except (ApiError, CredentialError, DomainError, OSError, KeyboardInterrupt) as exc:
+                # Distinguish a rejected identity probe from an ambiguous write on the wire.
+                exc.push_not_sent = True
+                raise
         payload = []
         for task in tasks:
             payload.append(

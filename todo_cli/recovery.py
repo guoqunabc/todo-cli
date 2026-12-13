@@ -31,7 +31,7 @@ def add_recovery_commands(sub):
                 "--expect-version", type=int, help="覆盖指定任务前核对当前版本，必须搭配 --task"
             )
         if name != "diff":
-            write_flags(p)
+            write_flags(p, planned=False)
         p.set_defaults(func=run)
 
 
@@ -68,7 +68,8 @@ def _fields(task):
 def _copy(task, current, service):
     fields = _fields(task)
     if any(
-        t.get("taskContent") == fields["taskContent"] and (t.get("todoTime") or 0) == fields["todoTime"]
+        t.get("taskContent") == fields["taskContent"]
+        and (t.get("todoTime") or 0) == fields["todoTime"]
         for t in current.values()
     ):
         raise ConflictError("已有同名同日任务，停止重建以防重复")
@@ -211,5 +212,7 @@ def run(args):
                 f"{r['state']}  {r['task_id']}  v{r['current_version']}  {r['title']}  {', '.join(r['fields'])}"
                 for r in rows
             )
-            return emit(args, {"differences": rows, "total": len(rows)}, text or "(可恢复字段无差异)")
+            return emit(
+                args, {"differences": rows, "total": len(rows)}, text or "(可恢复字段无差异)"
+            )
     execute(args, service, plans, require_confirm=True)

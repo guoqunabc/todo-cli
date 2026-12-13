@@ -1,4 +1,4 @@
-"""Read-only commands over a single task snapshot."""
+"""Read-only task queries and local network diagnostics."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 from datetime import datetime, timedelta
 
+from . import network
 from .client import ApiError
 from .domain import (
     DomainError,
@@ -96,6 +97,10 @@ def add_read_commands(sub) -> None:
 
     register("show", "按 taskId 或唯一关键词查看完整字段").add_argument("task_id")
     register("cats", "列出分类")
+    stats = sub.add_parser("stats", help="查看本机累计统计")
+    stats.add_argument("--network", required=True, action="store_true", help="离线查看网络和缓存统计")
+    stats.add_argument("--offline", action="store_true", default=True, help="仅访问本机（默认）")
+    stats.set_defaults(func=_network_stats)
     review = register("review", "周/月回顾")
     period = review.add_mutually_exclusive_group()
     period.add_argument("--week", action="store_true", help="本周（默认）")
@@ -335,6 +340,37 @@ def _review(args, tasks, now, today, categories_for):
         if len(rows) < len(long_pending):
             lines.append(f"  ... 还有 {len(long_pending) - len(rows)} 条")
     return data, "\n".join(lines)
+
+
+def cooldown_text(stats):
+    seconds = stats["cooldown_remaining"]
+    return f"本机限流冷却：剩余 {seconds} 秒" if seconds else "本机限流冷却：无已知等待时间"
+
+
+def _network_stats(args):
+    from .cli import emit
+
+    stats = network.snapshot()
+    lines = [
+        f"本机累计请求 {stats['requests']} 次（{stats['request_ms']} ms），限流 {stats['rate_limited']} 次",
+        f"重试等待 {stats['waits']} 次（{stats['wait_ms']} ms）",
+        cooldown_text(stats),
+    ]
+    for kind, label in (("tasks", "任务"), ("categories", "分类")):
+        cache = stats["cache"][kind]
+        total = cache["hits"] + cache["misses"]
+        rate = f"{cache['hit_rate']:.1%}（{cache['hits']}/{total}）" if total else "暂无样本"
+        lines.append(f"{label}缓存命中率：{rate}")
+    if stats["events"]:
+        lines.append("最近限流记录：")
+        for event in reversed(stats["events"]):
+            stamp = (
+                datetime.fromtimestamp(event["time"] / 1000).astimezone().isoformat(timespec="seconds")
+            )
+            delay = event["retry_after"]
+            wait = f"建议等待 {delay} 秒" if delay is not None else "等待时间未知"
+            lines.append(f"  {stamp}  {event['endpoint']}  {wait}")
+    emit(args, {"offline": True, "network": stats}, "\n".join(lines))
 
 
 def run(args) -> None:
